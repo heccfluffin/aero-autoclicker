@@ -1,0 +1,1497 @@
+#!/usr/bin/env python3
+"""
+AeroClick: a glossy, bubbly, Frutiger Aero autoclicker + key holder.
+
+Features
+  * Mouse autoclicker: interval (h/m/s/ms), random jitter, L/M/R button,
+    single/double click, run forever or N clicks, cursor or fixed position
+    (with a 3-second "pick" countdown).
+  * Key Hold: hold a keyboard key or mouse button down until stopped
+    (AFK walking, mining, ...), or spam-press it on an interval.
+  * Each action has its own global hotkey, in either Toggle mode
+    (press to start/stop) or Hold mode (runs only while the hotkey is held).
+  * Panic key stops everything. Start delay, always-on-top, minimize on start,
+    window opacity, animated bubbles toggle. Settings autosave to JSON.
+
+Requires:  pip install PySide6 pynput
+"""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import random
+import sys
+import threading
+import time
+from pathlib import Path
+
+from PySide6.QtCore import (QEasingCurve, QObject, QPointF, QPropertyAnimation,
+                            QRectF, Qt, QTimer, Property, Signal)
+from PySide6.QtGui import (QColor, QFont, QIcon, QLinearGradient, QPainter,
+                           QPainterPath, QPen, QPixmap, QRadialGradient, QRegion)
+from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QApplication,
+                               QButtonGroup, QFrame, QGraphicsDropShadowEffect,
+                               QGridLayout, QHBoxLayout, QLabel, QPushButton,
+                               QSizePolicy, QSlider, QSpinBox, QStackedWidget,
+                               QVBoxLayout, QWidget)
+
+try:
+    from pynput import keyboard, mouse
+    PYNPUT_ERROR = None
+except Exception as exc:  # no display / unsupported platform (e.g. pure Wayland)
+    keyboard = mouse = None
+    PYNPUT_ERROR = str(exc)
+
+APP_NAME = "AeroClick"
+CONFIG_PATH = Path.home() / ".aeroclick.json"
+SHADOW = 14  # px of soft drop-shadow around the frameless window
+
+DEFAULTS = {
+    "click": {
+        "h": 0, "m": 0, "s": 0, "ms": 100, "jitter": 0,
+        "button": "left", "type": "single",
+        "repeat": "forever", "count": 100,
+        "pos": "cursor", "x": 0, "y": 0,
+        "trigger": "toggle", "hotkey": "key:f6",
+    },
+    "key": {
+        "target": "key", "key": "char:w",
+        "mode": "hold", "spam_ms": 50,
+        "trigger": "toggle", "hotkey": "key:f7",
+    },
+    "app": {
+        "on_top": True, "bubbles": True, "delay_ms": 0,
+        "panic": "key:f8", "minimize": False, "opacity": 100,
+    },
+}
+
+
+def load_cfg() -> dict:
+    cfg = copy.deepcopy(DEFAULTS)
+    try:
+        saved = json.loads(CONFIG_PATH.read_text("utf-8"))
+        for section, values in saved.items():
+            if section in cfg and isinstance(values, dict):
+                for k, v in values.items():
+                    if k in cfg[section] and type(v) is type(cfg[section][k]):
+                        cfg[section][k] = v
+    except Exception:
+        pass
+    return cfg
+
+
+def save_cfg(cfg: dict) -> None:
+    try:
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), "utf-8")
+    except Exception:
+        pass
+
+
+def interval_seconds(c: dict) -> float:
+    total = c["h"] * 3600 + c["m"] * 60 + c["s"] + c["ms"] / 1000
+    return max(0.001, total)
+
+
+# --------------------------------------------------------------------------
+# key specs: a small serialisable string for every key ("key:f6", "char:w", "vk:96")
+# --------------------------------------------------------------------------
+NICE_NAMES = {
+    "space": "Space", "enter": "Enter", "esc": "Esc", "tab": "Tab",
+    "shift": "Shift", "shift_l": "L Shift", "shift_r": "R Shift",
+    "ctrl": "Ctrl", "ctrl_l": "L Ctrl", "ctrl_r": "R Ctrl",
+    "alt": "Alt", "alt_l": "L Alt", "alt_r": "R Alt", "alt_gr": "AltGr",
+    "cmd": "Win", "cmd_l": "L Win", "cmd_r": "R Win",
+    "caps_lock": "Caps Lock", "backspace": "Backspace", "delete": "Delete",
+    "insert": "Insert", "home": "Home", "end": "End",
+    "page_up": "Page Up", "page_down": "Page Down",
+    "up": "↑", "down": "↓", "left": "←", "right": "→",
+    "pause": "Pause", "scroll_lock": "Scroll Lock",
+    "print_screen": "Print Scr", "num_lock": "Num Lock", "menu": "Menu",
+}
+
+
+_SPECIAL_BY_VK: dict = {}
+
+
+def key_to_spec(key) -> str | None:
+    if keyboard is None or key is None:
+        return None
+    if isinstance(key, keyboard.Key):
+        return "key:" + key.name
+    if isinstance(key, keyboard.KeyCode):
+        if key.char and key.char.isprintable() and not key.char.isspace():
+            return "char:" + key.char.lower()
+        if key.vk is not None:
+            if not _SPECIAL_BY_VK:  # map raw codes back to named keys (F6, Shift, ...)
+                for k in keyboard.Key:
+                    vk = getattr(k.value, "vk", None)
+                    if vk is not None:
+                        _SPECIAL_BY_VK.setdefault(vk, k.name)
+            if key.vk in _SPECIAL_BY_VK:
+                return "key:" + _SPECIAL_BY_VK[key.vk]
+            return f"vk:{key.vk}"
+    return None
+
+
+def spec_to_key(spec: str):
+    kind, _, val = spec.partition(":")
+    if kind == "key":
+        return keyboard.Key[val]
+    if kind == "char":
+        return keyboard.KeyCode.from_char(val)
+    return keyboard.KeyCode.from_vk(int(val))
+
+
+def spec_label(spec: str | None) -> str:
+    if not spec:
+        return "none"
+    kind, _, val = spec.partition(":")
+    if kind == "key":
+        if val in NICE_NAMES:
+            return NICE_NAMES[val]
+        return val.upper() if len(val) <= 3 else val.replace("_", " ").title()
+    if kind == "char":
+        return val.upper()
+    return f"Key #{val}"
+
+
+# --------------------------------------------------------------------------
+# Engine: global hotkey listener + worker threads (no UI in here)
+# --------------------------------------------------------------------------
+class Engine(QObject):
+    key_event = Signal(str, bool)      # spec, pressed  (from listener thread)
+    state_changed = Signal()           # a worker started or stopped
+
+    def __init__(self, cfg: dict):
+        super().__init__()
+        self.cfg = cfg
+        self.clicks = 0
+        self.presses = 0
+        self.clicker_on = False
+        self.keyer_on = False
+        self.own_rect = (0, 0, 0, 0)   # our window, in pynput coordinates
+        self._click_stop = threading.Event()
+        self._key_stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._injecting: set[str] = set()
+        self.ok = keyboard is not None
+        if not self.ok:
+            return
+        self.kb = keyboard.Controller()
+        self.ms = mouse.Controller()
+        kwargs = {}
+        if sys.platform == "win32":
+            # ignore synthetic (injected) key events, i.e. our own key presses
+            kwargs["win32_event_filter"] = lambda msg, data: not (data.flags & 0x10)
+        self.listener = keyboard.Listener(on_press=self._on_press,
+                                          on_release=self._on_release, **kwargs)
+        self.listener.daemon = True
+        self.listener.start()
+
+    # ---- listener thread ---------------------------------------------------
+    def _spec(self, key):
+        if not isinstance(key, keyboard.Key):
+            try:  # strips Shift/Ctrl so "W" and "Shift+W" are the same key
+                key = self.listener.canonical(key)
+            except Exception:
+                pass
+        spec = key_to_spec(key)
+        return None if spec in self._injecting else spec
+
+    def _on_press(self, key):
+        spec = self._spec(key)
+        if spec:
+            self.key_event.emit(spec, True)
+
+    def _on_release(self, key):
+        spec = self._spec(key)
+        if spec:
+            self.key_event.emit(spec, False)
+
+    # ---- clicker -------------------------------------------------------------
+    def start_clicker(self):
+        if self.clicker_on or not self.ok:
+            return
+        self.clicker_on = True
+        self.clicks = 0
+        self._click_stop.clear()
+        self._spawn(self._click_loop)
+
+    def stop_clicker(self):
+        self._click_stop.set()
+
+    def _over_own_window(self) -> bool:
+        x, y, w, h = self.own_rect
+        px, py = self.ms.position
+        return x <= px < x + w and y <= py < y + h
+
+    def _click_loop(self):
+        c, stop = self.cfg["click"], self._click_stop
+        buttons = {"left": mouse.Button.left, "right": mouse.Button.right,
+                   "middle": mouse.Button.middle}
+        try:
+            delay = self.cfg["app"]["delay_ms"] / 1000
+            if delay and stop.wait(delay):
+                return
+            nxt = time.perf_counter()
+            while not stop.is_set():
+                if c["pos"] == "fixed":
+                    self.ms.position = (c["x"], c["y"])
+                # never click our own window, so the Stop orb can't stop itself
+                if not self._over_own_window():
+                    self.ms.click(buttons[c["button"]], 2 if c["type"] == "double" else 1)
+                    self.clicks += 1
+                    if c["repeat"] == "count" and self.clicks >= c["count"]:
+                        break
+                step = interval_seconds(c)
+                if c["jitter"]:
+                    j = c["jitter"] / 1000
+                    step = max(0.001, step + random.uniform(-j, j))
+                nxt += step
+                now = time.perf_counter()
+                if nxt < now - step:   # fell way behind (system hiccup): don't burst
+                    nxt = now
+                if nxt > now and stop.wait(nxt - now):
+                    break
+        finally:
+            self.clicker_on = False
+            self.state_changed.emit()
+
+    # ---- key holder -----------------------------------------------------------
+    def start_keyer(self):
+        if self.keyer_on or not self.ok:
+            return
+        self.keyer_on = True
+        self.presses = 0
+        self._key_stop.clear()
+        self._spawn(self._key_loop)
+
+    def stop_keyer(self):
+        self._key_stop.set()
+
+    def _key_loop(self):
+        k, stop = self.cfg["key"], self._key_stop
+        spec = None
+        held = False
+        try:
+            delay = self.cfg["app"]["delay_ms"] / 1000
+            if delay and stop.wait(delay):
+                return
+            if k["target"] == "key":
+                spec = k["key"]
+                key = spec_to_key(spec)
+                self._injecting.add(spec)
+                press, release = (lambda: self.kb.press(key)), (lambda: self.kb.release(key))
+            else:
+                btn = mouse.Button[k["target"]]
+                press, release = (lambda: self.ms.press(btn)), (lambda: self.ms.release(btn))
+
+            if k["mode"] == "hold":
+                press()
+                held = True
+                self.presses = 1
+                stop.wait()
+            else:
+                while not stop.is_set():
+                    period = max(10, k["spam_ms"]) / 1000
+                    press()
+                    held = True
+                    stop.wait(min(0.02, period * 0.4))  # keep it down long enough for games
+                    release()
+                    held = False
+                    self.presses += 1
+                    if stop.wait(period - min(0.02, period * 0.4)):
+                        break
+        finally:
+            if held:
+                try:
+                    release()
+                except Exception:
+                    pass
+            if spec:
+                time.sleep(0.05)  # let our own release event pass the listener first
+                self._injecting.discard(spec)
+            self.keyer_on = False
+            self.state_changed.emit()
+
+    # ---- misc --------------------------------------------------------------
+    def _spawn(self, fn):
+        t = threading.Thread(target=fn, daemon=True)
+        self._threads = [x for x in self._threads if x.is_alive()] + [t]
+        t.start()
+        self.state_changed.emit()
+
+    def stop_all(self):
+        self.stop_clicker()
+        self.stop_keyer()
+
+    def shutdown(self):
+        self.stop_all()
+        for t in self._threads:
+            t.join(timeout=0.5)
+        if self.ok:
+            self.listener.stop()
+
+
+# --------------------------------------------------------------------------
+# The look: Frutiger Aero stylesheet
+# --------------------------------------------------------------------------
+GLOSS_BTN = ("qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 {a}, stop:0.48 {b}, "
+             "stop:0.52 {c}, stop:1 {d})")
+
+QSS = f"""
+QWidget {{ color: #0d3b57; }}
+QWidget#page, QStackedWidget {{ background: transparent; }}
+
+QLabel#title {{ color: white; font-size: 12pt; font-weight: 700; letter-spacing: 0.5px; }}
+QLabel#field {{ color: #0c4466; font-weight: 600; }}
+QLabel#heading {{ color: #0b5a85; font-size: 11pt; font-weight: 700; }}
+QLabel#hint {{ color: #2a6d90; font-size: 9pt; }}
+QLabel#unit {{ color: #2f7398; }}
+QLabel#cps {{ color: #1d7a1a; font-weight: 700; }}
+QLabel#orbhint {{ color: #0b4f75; font-weight: 600; }}
+
+QFrame#glass {{
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
+        stop:0 rgba(255,255,255,215), stop:0.42 rgba(255,255,255,150),
+        stop:1 rgba(225,246,255,175));
+    border: 1px solid rgba(255,255,255,235);
+    border-radius: 18px;
+}}
+QFrame#status {{
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
+        stop:0 rgba(255,255,255,190), stop:1 rgba(230,248,255,140));
+    border: 1px solid rgba(255,255,255,230);
+    border-radius: 13px;
+}}
+
+QPushButton {{
+    color: #0b3d5c; font-weight: 600;
+    border: 1px solid #4b9acb; border-radius: 11px; padding: 5px 14px;
+    background: {GLOSS_BTN.format(a="#ffffff", b="#d6efff", c="#a9daf8", d="#d3f0ff")};
+}}
+QPushButton:hover {{
+    background: {GLOSS_BTN.format(a="#ffffff", b="#e4f5ff", c="#bfe6ff", d="#e3f7ff")};
+    border-color: #2f8fd0;
+}}
+QPushButton:pressed {{
+    background: {GLOSS_BTN.format(a="#b9e1fa", b="#9fd3f5", c="#7fc4ef", d="#a8dbf9")};
+}}
+QPushButton:disabled {{ color: #8fb2c6; border-color: #a9cde3; background: rgba(255,255,255,110); }}
+
+QPushButton[seg] {{ border-radius: 0px; padding: 5px 12px; margin: 0px; }}
+QPushButton[seg="first"] {{ border-top-left-radius: 11px; border-bottom-left-radius: 11px; }}
+QPushButton[seg="last"]  {{ border-top-right-radius: 11px; border-bottom-right-radius: 11px; }}
+QPushButton[seg="only"]  {{ border-radius: 11px; }}
+QPushButton[seg]:checked {{
+    color: white; border-color: #1673b0;
+    background: {GLOSS_BTN.format(a="#9fe3ff", b="#45b9f2", c="#1b97dd", d="#52c7f7")};
+}}
+QPushButton[seg]:checked:disabled {{
+    color: #eef7fc; border-color: #8dbfdc;
+    background: {GLOSS_BTN.format(a="#cfeefd", b="#a6d9f2", c="#8ecbea", d="#acdcf3")};
+}}
+QPushButton[tab] {{ padding: 6px 18px; font-size: 10pt; }}
+
+QPushButton#bind {{
+    font-weight: 800; min-width: 74px; padding: 4px 10px; color: #12405e;
+    border: 1px solid #7fb5d6; border-bottom: 3px solid #6aa3c7; border-radius: 8px;
+    background: {GLOSS_BTN.format(a="#ffffff", b="#f3faff", c="#e2f1fa", d="#f4fbff")};
+}}
+QPushButton#bind:hover {{ border-color: #3c9ad4; border-bottom-color: #2c86c0; }}
+QPushButton#bind[capturing="true"] {{
+    color: #3a5a00; border-color: #7cc22e; border-bottom-color: #5fa21a;
+    background: {GLOSS_BTN.format(a="#fbffe9", b="#e8ffb8", c="#cdf58a", d="#e6ffb0")};
+}}
+
+QSpinBox {{
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #e3f3fc, stop:0.35 #ffffff, stop:1 #ffffff);
+    border: 1px solid #86c1e3; border-radius: 8px; padding: 3px 4px;
+    selection-background-color: #3cb4f0; selection-color: white; font-weight: 600;
+}}
+QSpinBox:focus {{ border: 1px solid #1f9be3; }}
+QSpinBox::up-button, QSpinBox::down-button {{ subcontrol-origin: border; width: 0px; border: none; }}
+QSpinBox:disabled {{ color: #9bbccf; background: rgba(255,255,255,100); border-color: #b5d6ea; }}
+
+QSlider::groove:horizontal {{
+    height: 8px; border-radius: 4px; border: 1px solid #8cc4e6;
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #c4e5f8, stop:1 #eef9ff);
+}}
+QSlider::sub-page:horizontal {{
+    border-radius: 4px; border: 1px solid #3e9a25;
+    background: {GLOSS_BTN.format(a="#c8f7a0", b="#79d84a", c="#52b82c", d="#86e05a")};
+}}
+QSlider::handle:horizontal {{
+    width: 18px; height: 18px; margin: -6px 0; border-radius: 9px; border: 1px solid #3b8fc4;
+    background: qradialgradient(cx:0.5, cy:0.35, radius:0.75, fx:0.45, fy:0.2,
+        stop:0 #ffffff, stop:0.6 #d4eeff, stop:1 #8fcaf0);
+}}
+
+QToolTip {{
+    color: #0b3d5c; border: 1px solid #7fbde3; border-radius: 6px; padding: 4px;
+    background: #f2fbff;
+}}
+"""
+
+
+def soft_text_shadow(widget, color=QColor(0, 60, 110, 150), blur=8, dy=1):
+    fx = QGraphicsDropShadowEffect(widget)
+    fx.setBlurRadius(blur)
+    fx.setOffset(0, dy)
+    fx.setColor(color)
+    widget.setGraphicsEffect(fx)
+
+
+# --------------------------------------------------------------------------
+# painted widgets
+# --------------------------------------------------------------------------
+def paint_gloss_sphere(p: QPainter, r: QRectF, edge: QColor, mid: QColor, light: QColor):
+    """A shiny Aero orb: dark rim, glowing body, bottom bounce light, top gloss."""
+    c = r.center()
+    rad = r.width() / 2
+    p.setPen(Qt.NoPen)
+    p.setBrush(edge.darker(135))
+    p.drawEllipse(r)
+    inner = r.adjusted(1.5, 1.5, -1.5, -1.5)
+    body = QRadialGradient(QPointF(c.x(), c.y() + rad * 0.45), rad * 1.15)
+    body.setColorAt(0.0, light)
+    body.setColorAt(0.55, mid)
+    body.setColorAt(1.0, edge)
+    p.setBrush(body)
+    p.drawEllipse(inner)
+    # bottom bounce light
+    glow = QRadialGradient(QPointF(c.x(), inner.bottom() - rad * 0.18), rad * 0.7)
+    glow.setColorAt(0, QColor(255, 255, 255, 110))
+    glow.setColorAt(1, QColor(255, 255, 255, 0))
+    p.setBrush(glow)
+    p.drawEllipse(inner)
+    # top gloss
+    hl = QRectF(inner.left() + inner.width() * 0.16, inner.top() + inner.height() * 0.035,
+                inner.width() * 0.68, inner.height() * 0.5)
+    g = QLinearGradient(hl.topLeft(), hl.bottomLeft())
+    g.setColorAt(0, QColor(255, 255, 255, 235))
+    g.setColorAt(1, QColor(255, 255, 255, 15))
+    p.setBrush(g)
+    p.drawEllipse(hl)
+    # crisp rim highlight
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(QColor(255, 255, 255, 120), 1))
+    p.drawEllipse(inner.adjusted(0.5, 0.5, -0.5, -0.5))
+
+
+def make_logo(size=64) -> QPixmap:
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    r = QRectF(2, 2, size - 4, size - 4)
+    paint_gloss_sphere(p, r, QColor("#0d6fb8"), QColor("#2fb0ee"), QColor("#a8ecff"))
+    # little cursor arrow
+    s = size / 64
+    arrow = QPainterPath()
+    pts = [(25, 17), (25, 46), (32, 39), (37, 50), (42, 48), (37, 37), (47, 37)]
+    arrow.moveTo(pts[0][0] * s, pts[0][1] * s)
+    for x, y in pts[1:]:
+        arrow.lineTo(x * s, y * s)
+    arrow.closeSubpath()
+    p.setPen(QPen(QColor(10, 70, 120, 200), 1.6 * s))
+    p.setBrush(QColor(255, 255, 255, 245))
+    p.drawPath(arrow)
+    p.end()
+    return pm
+
+
+class Orb(QAbstractButton):
+    """The big glossy start/stop button."""
+
+    def __init__(self, diameter=104, parent=None):
+        super().__init__(parent)
+        self.d = diameter
+        self.setFixedSize(diameter + 36, diameter + 36)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.running = False
+        self._t = 0.0
+        self._hover = False
+        self._pulse = QTimer(self)
+        self._pulse.setInterval(33)
+        self._pulse.timeout.connect(self._tick)
+
+    def set_running(self, on: bool):
+        if on == self.running:
+            return
+        self.running = on
+        self._pulse.start() if on else self._pulse.stop()
+        self.update()
+
+    def _tick(self):
+        self._t += 0.11
+        self.update()
+
+    def enterEvent(self, e):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        m = 18
+        r = QRectF(m, m, self.d, self.d)
+        c = r.center()
+        if self.running:
+            edge, mid, light = QColor("#a3200c"), QColor("#f05a2e"), QColor("#ffc6a0")
+            halo_c = QColor(255, 120, 70)
+        else:
+            edge, mid, light = QColor("#1c7a12"), QColor("#56c92a"), QColor("#d2ffa6")
+            halo_c = QColor(120, 230, 80)
+        if not self.isEnabled():
+            edge, mid, light = QColor("#6d8796"), QColor("#a7bfcc"), QColor("#e6f1f7")
+        # halo
+        strength = 0.0
+        if self.running:
+            strength = 0.55 + 0.45 * math.sin(self._t)
+        elif self._hover and self.isEnabled():
+            strength = 0.6
+        if strength:
+            halo = QRadialGradient(c, self.d / 2 + m)
+            col = QColor(halo_c)
+            col.setAlpha(int(150 * strength))
+            halo.setColorAt(self.d / 2 / (self.d / 2 + m) * 0.92, col)
+            col.setAlpha(0)
+            halo.setColorAt(1, col)
+            p.setPen(Qt.NoPen)
+            p.setBrush(halo)
+            p.drawEllipse(c, self.d / 2 + m, self.d / 2 + m)
+        # soft drop shadow under the orb
+        sh = QRadialGradient(QPointF(c.x(), r.bottom() + 2), self.d * 0.42)
+        sh.setColorAt(0, QColor(0, 50, 90, 70))
+        sh.setColorAt(1, QColor(0, 50, 90, 0))
+        p.setPen(Qt.NoPen)
+        p.setBrush(sh)
+        p.drawEllipse(QPointF(c.x(), r.bottom() + 2), self.d * 0.42, self.d * 0.12)
+
+        paint_gloss_sphere(p, r, edge, mid, light)
+        if self.isDown():
+            p.setBrush(QColor(0, 30, 10, 45))
+            p.drawEllipse(r)
+
+        # glyph (play triangle / stop square) with a soft dark under-stroke
+        g = self.d * 0.2
+        path = QPainterPath()
+        if self.running:
+            path.addRoundedRect(QRectF(c.x() - g * 0.85, c.y() - g * 0.75, g * 1.7, g * 1.7), g * 0.25, g * 0.25)
+        else:
+            path.moveTo(c.x() - g * 0.7, c.y() - g * 1.0)
+            path.lineTo(c.x() + g * 1.05, c.y() + g * 0.05)
+            path.lineTo(c.x() - g * 0.7, c.y() + g * 1.1)
+            path.closeSubpath()
+        p.setPen(QPen(edge.darker(150), 3.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path.translated(0, 1.5))
+        p.setPen(QPen(QColor(255, 255, 255, 250), 2.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(QColor(255, 255, 255, 245))
+        p.drawPath(path)
+
+
+class TitleOrb(QAbstractButton):
+    """Tiny glossy window-control bubble (minimize / close)."""
+
+    def __init__(self, kind: str, parent=None):
+        super().__init__(parent)
+        self.kind = kind
+        self.setFixedSize(22, 22)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._hover = False
+
+    def enterEvent(self, e):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(2, 2, 18, 18)
+        if self.kind == "close":
+            cols = (QColor("#a8190f"), QColor("#ee4a37"), QColor("#ffb5a3"))
+        else:
+            cols = (QColor("#0f63a6"), QColor("#30a7e8"), QColor("#b2ecff"))
+        if self._hover:
+            cols = tuple(c.lighter(112) for c in cols)
+        paint_gloss_sphere(p, r, *cols)
+        p.setPen(QPen(QColor(255, 255, 255, 240 if self._hover else 190), 1.8, Qt.SolidLine, Qt.RoundCap))
+        c = r.center()
+        if self.kind == "close":
+            p.drawLine(QPointF(c.x() - 3.5, c.y() - 3.5), QPointF(c.x() + 3.5, c.y() + 3.5))
+            p.drawLine(QPointF(c.x() + 3.5, c.y() - 3.5), QPointF(c.x() - 3.5, c.y() + 3.5))
+        else:
+            p.drawLine(QPointF(c.x() - 4, c.y() + 1), QPointF(c.x() + 4, c.y() + 1))
+
+
+class ToggleSwitch(QAbstractButton):
+    """Glossy pill switch, green when on."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setFixedSize(50, 26)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._pos = 0.0
+        self._anim = QPropertyAnimation(self, b"knob", self)
+        self._anim.setDuration(160)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self.toggled.connect(self._animate)
+
+    def _animate(self, on):
+        self._anim.stop()
+        self._anim.setStartValue(self._pos)
+        self._anim.setEndValue(1.0 if on else 0.0)
+        self._anim.start()
+
+    def snap(self):
+        self._pos = 1.0 if self.isChecked() else 0.0
+        self.update()
+
+    def get_knob(self):
+        return self._pos
+
+    def set_knob(self, v):
+        self._pos = v
+        self.update()
+
+    knob = Property(float, get_knob, set_knob)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        track = QRectF(1, 3, self.width() - 2, self.height() - 6)
+        rad = track.height() / 2
+        g = QLinearGradient(track.topLeft(), track.bottomLeft())
+        t = self._pos
+        off = [QColor("#c9dbe6"), QColor("#e6f0f6")]
+        on = [QColor("#4fb82a"), QColor("#a5ee74")]
+        for i, stop in enumerate((0.0, 1.0)):
+            a, b = off[i], on[i]
+            g.setColorAt(stop, QColor(int(a.red() + (b.red() - a.red()) * t),
+                                      int(a.green() + (b.green() - a.green()) * t),
+                                      int(a.blue() + (b.blue() - a.blue()) * t)))
+        p.setPen(QPen(QColor("#3e9a25") if t > 0.5 else QColor("#8fb4ca"), 1))
+        p.setBrush(g)
+        p.drawRoundedRect(track, rad, rad)
+        # gloss on track
+        gl = QRectF(track.left() + 3, track.top() + 1.5, track.width() - 6, track.height() * 0.42)
+        lg = QLinearGradient(gl.topLeft(), gl.bottomLeft())
+        lg.setColorAt(0, QColor(255, 255, 255, 170))
+        lg.setColorAt(1, QColor(255, 255, 255, 20))
+        p.setPen(Qt.NoPen)
+        p.setBrush(lg)
+        p.drawRoundedRect(gl, gl.height() / 2, gl.height() / 2)
+        # knob
+        d = self.height() - 2
+        x = 1 + (self.width() - d - 2) * t
+        kr = QRectF(x, 1, d, d)
+        paint_gloss_sphere(p, kr, QColor("#7fa9c2"), QColor("#e9f5fc"), QColor("#ffffff"))
+
+
+class Segmented(QWidget):
+    """Row of joined glossy pills, one checked (iTunes-style)."""
+    changed = Signal(str)
+
+    def __init__(self, options, parent=None, tab=False):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        self.buttons = {}
+        for i, (value, label) in enumerate(options):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setCursor(Qt.PointingHandCursor)
+            pos = "only" if len(options) == 1 else "first" if i == 0 else "last" if i == len(options) - 1 else "mid"
+            b.setProperty("seg", pos)
+            if tab:
+                b.setProperty("tab", True)
+            self.group.addButton(b)
+            self.buttons[value] = b
+            lay.addWidget(b)
+            b.clicked.connect(lambda _=False, v=value: self.changed.emit(v))
+
+    def value(self):
+        for v, b in self.buttons.items():
+            if b.isChecked():
+                return v
+
+    def set_value(self, v):
+        if v in self.buttons:
+            self.buttons[v].setChecked(True)
+
+
+class BindButton(QPushButton):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("bind")
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Click, then press any key (Esc cancels)")
+        self.spec = None
+
+    def set_spec(self, spec):
+        self.spec = spec
+        self.setText(spec_label(spec))
+
+    def set_capturing(self, on):
+        self.setProperty("capturing", "true" if on else "false")
+        self.setText("press a key…" if on else spec_label(self.spec))
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+
+def spin(lo, hi, width=64, suffix=""):
+    s = QSpinBox()
+    s.setRange(lo, hi)
+    s.setButtonSymbols(QAbstractSpinBox.NoButtons)
+    s.setAlignment(Qt.AlignCenter)
+    s.setFixedWidth(width)
+    s.setAccelerated(True)
+    if suffix:
+        s.setSuffix(suffix)
+    return s
+
+
+def label(text, name="field"):
+    lb = QLabel(text)
+    lb.setObjectName(name)
+    return lb
+
+
+# --------------------------------------------------------------------------
+# The window
+# --------------------------------------------------------------------------
+class Bubble:
+    __slots__ = ("x", "y", "r", "vy", "phase", "amp")
+
+    def __init__(self, w, h, anywhere=True):
+        self.r = random.uniform(5, 26)
+        self.x = random.uniform(0, w)
+        self.y = random.uniform(0, h) if anywhere else h + self.r + random.uniform(0, 80)
+        self.vy = random.uniform(0.12, 0.45) * (1.25 - self.r / 40)
+        self.phase = random.uniform(0, math.tau)
+        self.amp = random.uniform(4, 14)
+
+    def pos(self, t):
+        return self.x + math.sin(t * 0.6 + self.phase) * self.amp, self.y
+
+
+class AeroClick(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.cfg = load_cfg()
+        self.engine = Engine(self.cfg)
+        self.engine.key_event.connect(self.on_key)
+        self.engine.state_changed.connect(self.refresh_state)
+
+        self._down: set[str] = set()
+        self._release_timers: dict[str, QTimer] = {}
+        self._loaders = []
+        self.capture = None          # (BindButton, setter)
+        self._flash = ""             # temporary status message
+        self._flash_until = 0.0
+        self._pick_left = 0
+
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(QIcon(make_logo(64)))
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFocusPolicy(Qt.ClickFocus)
+        self.resize(460 + 2 * SHADOW, 660 + 2 * SHADOW)
+
+        self.bubbles = [Bubble(460, 660) for _ in range(16)]
+        self._t = 0.0
+        self.bubble_timer = QTimer(self)
+        self.bubble_timer.setInterval(33)
+        self.bubble_timer.timeout.connect(self._tick_bubbles)
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(400)
+        self._save_timer.timeout.connect(lambda: save_cfg(self.cfg))
+
+        self._build()
+        self.load_widgets()
+        self.apply_app_settings(first=True)
+
+        self.status_timer = QTimer(self)
+        self.status_timer.setInterval(100)
+        self.status_timer.timeout.connect(self.refresh_status)
+        self.status_timer.start()
+        self.refresh_state()
+
+        self._pick_timer = QTimer(self)
+        self._pick_timer.setInterval(1000)
+        self._pick_timer.timeout.connect(self._pick_tick)
+
+    # ------------------------------------------------------------------ build
+    def _build(self):
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(SHADOW + 14, SHADOW + 8, SHADOW + 14, SHADOW + 14)
+        outer.setSpacing(10)
+
+        # title bar
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        logo = QLabel()
+        logo.setPixmap(make_logo(26))
+        title = label(APP_NAME, "title")
+        soft_text_shadow(title)
+        bar.addWidget(logo)
+        bar.addWidget(title)
+        bar.addStretch(1)
+        mini, close = TitleOrb("min"), TitleOrb("close")
+        mini.clicked.connect(self.showMinimized)
+        close.clicked.connect(self.close)
+        bar.addWidget(mini)
+        bar.addWidget(close)
+        outer.addLayout(bar)
+
+        # tabs
+        self.tabs = Segmented([("click", "Clicker"), ("key", "Key Hold"), ("app", "Settings")], tab=True)
+        self.tabs.set_value("click")
+        trow = QHBoxLayout()
+        trow.addStretch(1)
+        trow.addWidget(self.tabs)
+        trow.addStretch(1)
+        outer.addLayout(trow)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._page_clicker())
+        self.stack.addWidget(self._page_key())
+        self.stack.addWidget(self._page_settings())
+        self.tabs.changed.connect(lambda v: self.stack.setCurrentIndex(["click", "key", "app"].index(v)))
+        outer.addWidget(self.stack, 1)
+
+        # status pill
+        status = QFrame()
+        status.setObjectName("status")
+        sl = QHBoxLayout(status)
+        sl.setContentsMargins(12, 6, 12, 6)
+        self.status_dot = QLabel()
+        self.status_dot.setFixedSize(12, 12)
+        self.status_text = label("", "hint")
+        sl.addWidget(self.status_dot)
+        sl.addWidget(self.status_text, 1)
+        outer.addWidget(status)
+
+    def _card(self):
+        page = QWidget()
+        page.setObjectName("page")
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        card = QFrame()
+        card.setObjectName("glass")
+        v.addWidget(card)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(18, 16, 18, 10)
+        lay.setSpacing(8)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(1, 1)
+        lay.addLayout(grid)
+        return page, lay, grid
+
+    def _row(self, grid, text, *widgets, stretch=True):
+        r = grid.rowCount()
+        grid.addWidget(label(text), r, 0, Qt.AlignVCenter)
+        box = QHBoxLayout()
+        box.setSpacing(6)
+        for w in widgets:
+            box.addWidget(w) if isinstance(w, QWidget) else box.addLayout(w)
+        if stretch:
+            box.addStretch(1)
+        grid.addLayout(box, r, 1)
+
+    def _orb_area(self, lay, which):
+        lay.addStretch(1)
+        orb = Orb(104)
+        orb.clicked.connect(lambda: self.toggle(which, from_ui=True))
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(orb)
+        row.addStretch(1)
+        lay.addLayout(row)
+        hint = label("", "orbhint")
+        hint.setAlignment(Qt.AlignCenter)
+        lay.addWidget(hint)
+        lay.addSpacing(4)
+        return orb, hint
+
+    def _page_clicker(self):
+        page, lay, g = self._card()
+        c = "click"
+        # interval
+        self.sp_h, self.sp_m = spin(0, 23, 50), spin(0, 59, 50)
+        self.sp_s, self.sp_ms = spin(0, 59, 50), spin(0, 999, 58)
+        for sp, k in ((self.sp_h, "h"), (self.sp_m, "m"), (self.sp_s, "s"), (self.sp_ms, "ms")):
+            self.bind_spin(sp, c, k)
+        inter = QHBoxLayout()
+        inter.setSpacing(3)
+        for sp, u in ((self.sp_h, "h"), (self.sp_m, "m"), (self.sp_s, "s"), (self.sp_ms, "ms")):
+            inter.addWidget(sp)
+            inter.addWidget(label(u, "unit"))
+            inter.addSpacing(4)
+        self._row(g, "Interval", inter)
+        self.cps_label = label("", "cps")
+        self.sp_jit = spin(0, 10000, 70, " ms")
+        self.sp_jit.setToolTip("Each delay is randomly nudged by up to ± this much: looks more human")
+        self.bind_spin(self.sp_jit, c, "jitter")
+        self._row(g, "Random ±", self.sp_jit, self.cps_label)
+
+        self.seg_btn = Segmented([("left", "Left"), ("middle", "Middle"), ("right", "Right")])
+        self.bind_seg(self.seg_btn, c, "button")
+        self._row(g, "Button", self.seg_btn)
+        self.seg_type = Segmented([("single", "Single"), ("double", "Double")])
+        self.bind_seg(self.seg_type, c, "type")
+        self._row(g, "Click", self.seg_type)
+
+        self.seg_rep = Segmented([("forever", "Forever"), ("count", "Count")])
+        self.bind_seg(self.seg_rep, c, "repeat")
+        self.sp_count = spin(1, 10_000_000, 84)
+        self.bind_spin(self.sp_count, c, "count")
+        self._row(g, "Repeat", self.seg_rep, self.sp_count, label("times", "unit"))
+
+        self.seg_pos = Segmented([("cursor", "Cursor"), ("fixed", "Fixed")])
+        self.bind_seg(self.seg_pos, c, "pos")
+        self._row(g, "Position", self.seg_pos)
+        self.sp_x, self.sp_y = spin(-20000, 20000, 66), spin(-20000, 20000, 66)
+        self.bind_spin(self.sp_x, c, "x")
+        self.bind_spin(self.sp_y, c, "y")
+        self.pick_btn = QPushButton("Pick")
+        self.pick_btn.setFocusPolicy(Qt.NoFocus)
+        self.pick_btn.setToolTip("Hover the spot you want: position is captured after 3 seconds")
+        self.pick_btn.clicked.connect(self.start_pick)
+        self._row(g, "", label("X", "unit"), self.sp_x, label("Y", "unit"), self.sp_y, self.pick_btn)
+
+        self.seg_ctrig = Segmented([("toggle", "Toggle"), ("hold", "Hold")])
+        self.seg_ctrig.setToolTip("Toggle: tap hotkey to start/stop\nHold: clicks only while hotkey is held")
+        self.bind_seg(self.seg_ctrig, c, "trigger")
+        self.bind_chotkey = BindButton()
+        self.bind_bind(self.bind_chotkey, c, "hotkey")
+        self._row(g, "Hotkey", self.bind_chotkey, self.seg_ctrig)
+
+        self.orb_click, self.hint_click = self._orb_area(lay, "click")
+        return page
+
+    def _page_key(self):
+        page, lay, g = self._card()
+        k = "key"
+        self.seg_target = Segmented([("key", "Key"), ("left", "LMB"), ("right", "RMB"), ("middle", "MMB")])
+        self.seg_target.setToolTip("Hold a keyboard key, or a mouse button")
+        self.bind_seg(self.seg_target, k, "target")
+        self._row(g, "Target", self.seg_target)
+        self.bind_target = BindButton()
+        self.bind_bind(self.bind_target, k, "key")
+        self._row(g, "Key", self.bind_target)
+
+        self.seg_mode = Segmented([("hold", "Hold down"), ("spam", "Spam")])
+        self.seg_mode.setToolTip("Hold down: press once and keep it pressed until stopped\nSpam: tap repeatedly")
+        self.bind_seg(self.seg_mode, k, "mode")
+        self._row(g, "Mode", self.seg_mode)
+        self.sp_spam = spin(10, 600_000, 80, " ms")
+        self.bind_spin(self.sp_spam, k, "spam_ms")
+        self._row(g, "Spam every", self.sp_spam)
+
+        self.seg_ktrig = Segmented([("toggle", "Toggle"), ("hold", "Hold")])
+        self.seg_ktrig.setToolTip("Toggle: tap hotkey to start/stop\nHold: active only while hotkey is held")
+        self.bind_seg(self.seg_ktrig, k, "trigger")
+        self.bind_khotkey = BindButton()
+        self.bind_bind(self.bind_khotkey, k, "hotkey")
+        self._row(g, "Hotkey", self.bind_khotkey, self.seg_ktrig)
+
+        tip = label("Hold down keeps the key pressed until you stop it: great for AFK "
+                    "walking, auto-run or holding a mouse button to mine.", "hint")
+        tip.setWordWrap(True)
+        g.addWidget(tip, g.rowCount(), 0, 1, 2)
+
+        self.orb_key, self.hint_key = self._orb_area(lay, "key")
+        return page
+
+    def _page_settings(self):
+        page, lay, g = self._card()
+        a = "app"
+        self.sw_top = ToggleSwitch()
+        self.bind_switch(self.sw_top, a, "on_top")
+        self._row(g, "Always on top", self.sw_top)
+        self.sw_min = ToggleSwitch()
+        self.sw_min.setToolTip("Minimize AeroClick when you start from the orb button")
+        self.bind_switch(self.sw_min, a, "minimize")
+        self._row(g, "Minimize on start", self.sw_min)
+        self.sw_bub = ToggleSwitch()
+        self.bind_switch(self.sw_bub, a, "bubbles")
+        self._row(g, "Floating bubbles", self.sw_bub)
+
+        self.sp_delay = spin(0, 60_000, 84, " ms")
+        self.sp_delay.setToolTip("Wait this long after starting before the first click/press")
+        self.bind_spin(self.sp_delay, a, "delay_ms")
+        self._row(g, "Start delay", self.sp_delay)
+
+        self.bind_panic = BindButton()
+        self.bind_panic.setToolTip("Stops the clicker and releases held keys, always. Click to rebind.")
+        self.bind_bind(self.bind_panic, a, "panic")
+        self._row(g, "Panic key", self.bind_panic, label("stops everything", "unit"))
+
+        self.sl_op = QSlider(Qt.Horizontal)
+        self.sl_op.setRange(40, 100)
+        self.sl_op.setFocusPolicy(Qt.NoFocus)
+        self.sl_op.valueChanged.connect(lambda v: self.set(a, "opacity", v))
+        self._loaders.append(lambda: self.sl_op.setValue(self.cfg[a]["opacity"]))
+        self._row(g, "Opacity", self.sl_op, stretch=False)
+
+        lay.addSpacing(6)
+        about = label(
+            "<b>How hotkeys work</b><br>"
+            "Hotkeys are global: they work even when AeroClick isn't focused. "
+            "<i>Toggle</i> = tap to start/stop, <i>Hold</i> = runs only while you hold it.<br>"
+            "The clicker never clicks on AeroClick's own window, so the orb can always stop it.",
+            "hint")
+        about.setWordWrap(True)
+        lay.addWidget(about)
+        lay.addStretch(1)
+
+        row = QHBoxLayout()
+        reset = QPushButton("Reset to defaults")
+        reset.setFocusPolicy(Qt.NoFocus)
+        reset.clicked.connect(self.reset_defaults)
+        row.addWidget(reset)
+        row.addStretch(1)
+        cfgl = label("settings autosave ✓", "hint")
+        cfgl.setToolTip(f"Saved to {CONFIG_PATH}")
+        row.addWidget(cfgl)
+        lay.addLayout(row)
+        return page
+
+    # -------------------------------------------------------- data binding
+    def set(self, section, key, value):
+        self.cfg[section][key] = value
+        self._save_timer.start()
+        self.update_derived()
+        if section == "app":
+            self.apply_app_settings()
+
+    def bind_spin(self, w, section, key):
+        w.valueChanged.connect(lambda v: self.set(section, key, v))
+        self._loaders.append(lambda: w.setValue(self.cfg[section][key]))
+
+    def bind_seg(self, w, section, key):
+        w.changed.connect(lambda v: self.set(section, key, v))
+        self._loaders.append(lambda: w.set_value(self.cfg[section][key]))
+
+    def bind_switch(self, w, section, key):
+        w.toggled.connect(lambda v: self.set(section, key, v))
+        self._loaders.append(lambda: (w.setChecked(self.cfg[section][key]), w.snap()))
+
+    def bind_bind(self, w, section, key):
+        def setter(spec):
+            clash = self.conflict(spec, (section, key))
+            if clash:
+                self.flash(f"{spec_label(spec)} is already used for {clash}")
+                return
+            w.set_spec(spec)
+            self.set(section, key, spec)
+        w.clicked.connect(lambda: self.begin_capture(w, setter))
+        self._loaders.append(lambda: w.set_spec(self.cfg[section][key]))
+
+    def load_widgets(self):
+        for f in self._loaders:
+            f()
+        self.update_derived()
+
+    def conflict(self, spec, slot):
+        slots = {("click", "hotkey"): "the Clicker hotkey",
+                 ("key", "hotkey"): "the Key Hold hotkey",
+                 ("app", "panic"): "the panic key"}
+        if self.cfg["key"]["target"] == "key" or slot == ("key", "key"):
+            slots[("key", "key")] = "the held key"
+        for s, name in slots.items():
+            if s != slot and self.cfg[s[0]][s[1]] == spec:
+                return name
+        return None
+
+    def update_derived(self):
+        c, k = self.cfg["click"], self.cfg["key"]
+        iv = interval_seconds(c)
+        cps = 1 / iv
+        self.cps_label.setText(f"≈ {cps:,.1f} CPS" if cps >= 1 else f"≈ 1 click / {iv:,.1f}s")
+        self.sp_count.setEnabled(c["repeat"] == "count")
+        fixed = c["pos"] == "fixed"
+        self.sp_x.setEnabled(fixed)
+        self.sp_y.setEnabled(fixed)
+        self.bind_target.setEnabled(k["target"] == "key")
+        self.sp_spam.setEnabled(k["mode"] == "spam")
+        for hint, sec in ((self.hint_click, c), (self.hint_key, k)):
+            hk = spec_label(sec["hotkey"])
+            hint.setText(f"tap  {hk}  to start / stop" if sec["trigger"] == "toggle"
+                         else f"hold  {hk}  to run")
+
+    def apply_app_settings(self, first=False):
+        a = self.cfg["app"]
+        self.setWindowOpacity(a["opacity"] / 100)
+        on_top = bool(self.windowFlags() & Qt.WindowStaysOnTopHint)
+        if on_top != a["on_top"]:
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, a["on_top"])
+            if not first:
+                self.show()
+        if a["bubbles"] and not self.bubble_timer.isActive():
+            self.bubble_timer.start()
+        elif not a["bubbles"]:
+            self.bubble_timer.stop()
+
+    def reset_defaults(self):
+        self.engine.stop_all()
+        for sec in self.cfg:
+            self.cfg[sec].clear()
+            self.cfg[sec].update(copy.deepcopy(DEFAULTS[sec]))
+        self.load_widgets()
+        self.apply_app_settings()
+        save_cfg(self.cfg)
+        self.flash("Settings reset ✓")
+
+    # -------------------------------------------------------- key capture
+    def begin_capture(self, btn, setter):
+        if not self.engine.ok:
+            return
+        if self.capture:
+            self.capture[0].set_capturing(False)
+        fw = QApplication.focusWidget()
+        if fw:
+            fw.clearFocus()  # don't let the key also type into a spinbox
+        self.capture = (btn, setter)
+        btn.set_capturing(True)
+
+    def end_capture(self, spec):
+        btn, setter = self.capture
+        self.capture = None
+        btn.set_capturing(False)
+        if spec != "key:esc":
+            setter(spec)
+        self.update_derived()
+
+    # -------------------------------------------------------- hotkeys
+    def on_key(self, spec, pressed):
+        """Turn raw (auto-repeating, possibly bouncy) events into clean down/up edges."""
+        if pressed:
+            t = self._release_timers.pop(spec, None)
+            if t:            # X11 auto-repeat sends release+press pairs: still held
+                t.stop()
+                return
+            if spec in self._down:
+                return       # auto-repeat
+            self._down.add(spec)
+            self.on_edge(spec, True)
+        elif spec in self._down and spec not in self._release_timers:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.setInterval(35)
+            t.timeout.connect(lambda s=spec: self._released(s))
+            self._release_timers[spec] = t
+            t.start()
+
+    def _released(self, spec):
+        self._release_timers.pop(spec, None)
+        self._down.discard(spec)
+        self.on_edge(spec, False)
+
+    def on_edge(self, spec, down):
+        if self.capture:
+            if down:
+                self.end_capture(spec)
+            return
+        if down and spec == self.cfg["app"]["panic"]:
+            self.engine.stop_all()
+            self.flash("Panic! Everything stopped.")
+            return
+        for which in ("click", "key"):
+            c = self.cfg[which]
+            if spec != c["hotkey"]:
+                continue
+            if c["trigger"] == "toggle":
+                if down:
+                    self.toggle(which)
+            elif down:
+                self.start(which)
+            else:
+                self.stop(which)
+
+    # -------------------------------------------------------- start/stop
+    def is_on(self, which):
+        return self.engine.clicker_on if which == "click" else self.engine.keyer_on
+
+    def start(self, which):
+        self.engine.start_clicker() if which == "click" else self.engine.start_keyer()
+
+    def stop(self, which):
+        self.engine.stop_clicker() if which == "click" else self.engine.stop_keyer()
+        self.refresh_state()
+
+    def toggle(self, which, from_ui=False):
+        if not self.engine.ok:
+            return
+        if self.is_on(which):
+            self.stop(which)
+        else:
+            self.start(which)
+            if from_ui and self.cfg["app"]["minimize"]:
+                self.showMinimized()
+
+    def refresh_state(self):
+        e = self.engine
+        self.orb_click.set_running(e.clicker_on and not e._click_stop.is_set())
+        self.orb_key.set_running(e.keyer_on and not e._key_stop.is_set())
+        self.refresh_status()
+
+    def flash(self, msg, secs=2.5):
+        self._flash = msg
+        self._flash_until = time.monotonic() + secs
+        self.refresh_status()
+
+    def refresh_status(self):
+        e = self.engine
+        if not e.ok:
+            txt, col = "Input backend unavailable: " + (PYNPUT_ERROR or "?")[:80], "#e0552f"
+        elif self._flash and time.monotonic() < self._flash_until:
+            txt, col = self._flash, "#f0a92e"
+        else:
+            parts = []
+            if e.clicker_on:
+                parts.append(f"clicking · {e.clicks:,} clicks")
+            if e.keyer_on:
+                k = self.cfg["key"]
+                what = spec_label(k["key"]) if k["target"] == "key" else {"left": "LMB", "right": "RMB", "middle": "MMB"}[k["target"]]
+                parts.append(f"holding {what}" if k["mode"] == "hold" else f"spamming {what} · {e.presses:,}")
+            if parts:
+                txt, col = "  ·  ".join(parts), "#4fd12a"
+            else:
+                txt, col = f"Ready  ·  panic key {spec_label(self.cfg['app']['panic'])}", "#3aaee8"
+        if self._pick_left:
+            txt, col = f"Hover your target… capturing in {self._pick_left}", "#f0a92e"
+        self.status_text.setText(txt)
+        self.status_dot.setPixmap(self._dot(col))
+        # keep the engine's idea of "our own window" up to date (in pynput coords)
+        g = self.geometry()
+        dpr = self.devicePixelRatioF() if sys.platform == "win32" else 1.0
+        self.engine.own_rect = (g.x() * dpr, g.y() * dpr, g.width() * dpr, g.height() * dpr)
+
+    def _dot(self, col):
+        key = ("dot", col)
+        cache = self.__dict__.setdefault("_dots", {})
+        if key not in cache:
+            pm = QPixmap(24, 24)
+            pm.setDevicePixelRatio(2)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing)
+            c = QColor(col)
+            paint_gloss_sphere(p, QRectF(0.5, 0.5, 11, 11), c.darker(160), c, c.lighter(160))
+            p.end()
+            cache[key] = pm
+        return cache[key]
+
+    # -------------------------------------------------------- pick position
+    def start_pick(self):
+        if not self.engine.ok:
+            return
+        self._pick_left = 3
+        self.pick_btn.setText("3…")
+        self.pick_btn.setEnabled(False)
+        self._pick_timer.start()
+        self.refresh_status()
+
+    def _pick_tick(self):
+        self._pick_left -= 1
+        if self._pick_left > 0:
+            self.pick_btn.setText(f"{self._pick_left}…")
+            self.refresh_status()
+            return
+        self._pick_timer.stop()
+        x, y = (int(v) for v in self.engine.ms.position)
+        self.sp_x.setValue(x)
+        self.sp_y.setValue(y)
+        self.seg_pos.set_value("fixed")
+        self.set("click", "pos", "fixed")
+        self.pick_btn.setText("Pick")
+        self.pick_btn.setEnabled(True)
+        self.flash(f"Position captured: {x}, {y}")
+
+    # -------------------------------------------------------- background
+    def _tick_bubbles(self):
+        self._t += 0.033
+        w, h = self.width() - 2 * SHADOW, self.height() - 2 * SHADOW
+        region = QRegion()
+        for b in self.bubbles:
+            x0, y0 = b.pos(self._t - 0.033)
+            b.y -= b.vy
+            if b.y < -b.r - 4:
+                nb = Bubble(w, h, anywhere=False)
+                b.x, b.y, b.r, b.vy, b.phase, b.amp = nb.x, nb.y, nb.r, nb.vy, nb.phase, nb.amp
+            x1, y1 = b.pos(self._t)
+            pad = b.r + 3
+            region += QRectF(min(x0, x1) - pad + SHADOW, min(y0, y1) - pad + SHADOW,
+                             abs(x1 - x0) + 2 * pad, abs(y1 - y0) + 2 * pad).toAlignedRect()
+        self.update(region)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        body = QRectF(SHADOW, SHADOW, self.width() - 2 * SHADOW, self.height() - 2 * SHADOW)
+        radius = 22
+
+        # soft window shadow
+        p.setPen(Qt.NoPen)
+        for i in range(SHADOW, 0, -1):
+            a = int(34 * (1 - i / SHADOW) ** 2)
+            p.setBrush(QColor(0, 40, 80, a))
+            p.drawRoundedRect(body.adjusted(-i, -i + 3, i, i + 3), radius + i, radius + i)
+
+        clip = QPainterPath()
+        clip.addRoundedRect(body, radius, radius)
+        p.setClipPath(clip)
+        w, h, x0, y0 = body.width(), body.height(), body.left(), body.top()
+
+        # sky
+        sky = QLinearGradient(0, y0, 0, y0 + h)
+        sky.setColorAt(0.0, QColor("#1a8fd6"))
+        sky.setColorAt(0.35, QColor("#6ccaf5"))
+        sky.setColorAt(0.75, QColor("#c9f0ff"))
+        sky.setColorAt(1.0, QColor("#effcff"))
+        p.fillRect(body, sky)
+
+        # sun glare top-right
+        sun = QRadialGradient(QPointF(x0 + w * 0.88, y0 + 30), w * 0.55)
+        sun.setColorAt(0, QColor(255, 255, 255, 200))
+        sun.setColorAt(0.25, QColor(255, 255, 240, 80))
+        sun.setColorAt(1, QColor(255, 255, 255, 0))
+        p.fillRect(body, sun)
+
+        # aurora swooshes
+        for k, (yy, amp, alpha, thick) in enumerate(((0.30, 60, 70, 46), (0.40, -45, 50, 30), (0.52, 35, 40, 60))):
+            path = QPainterPath()
+            path.moveTo(x0 - 20, y0 + h * yy)
+            path.cubicTo(x0 + w * 0.3, y0 + h * yy - amp, x0 + w * 0.6, y0 + h * yy + amp,
+                         x0 + w + 20, y0 + h * yy - amp * 0.4)
+            grad = QLinearGradient(x0, 0, x0 + w, 0)
+            grad.setColorAt(0, QColor(255, 255, 255, 0))
+            grad.setColorAt(0.5, QColor(255, 255, 255, alpha))
+            grad.setColorAt(1, QColor(255, 255, 255, 0))
+            p.setPen(QPen(grad, thick, Qt.SolidLine, Qt.RoundCap))
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(path)
+
+        # rolling green hills
+        p.setPen(Qt.NoPen)
+        for (base, amp, c1, c2) in ((0.80, 30, "#a6ec6c", "#4fb52d"), (0.88, 22, "#7fdc48", "#2f9a1e")):
+            hill = QPainterPath()
+            hill.moveTo(x0, y0 + h)
+            hill.lineTo(x0, y0 + h * base)
+            hill.cubicTo(x0 + w * 0.35, y0 + h * base - amp, x0 + w * 0.6, y0 + h * base + amp,
+                         x0 + w, y0 + h * base - amp * 0.6)
+            hill.lineTo(x0 + w, y0 + h)
+            hill.closeSubpath()
+            hg = QLinearGradient(0, y0 + h * base - amp, 0, y0 + h)
+            hg.setColorAt(0, QColor(c1))
+            hg.setColorAt(1, QColor(c2))
+            p.setBrush(hg)
+            p.drawPath(hill)
+            # glossy rim on the hill top
+            p.setPen(QPen(QColor(255, 255, 255, 90), 2))
+            p.setBrush(Qt.NoBrush)
+            rim = QPainterPath()
+            rim.moveTo(x0, y0 + h * base)
+            rim.cubicTo(x0 + w * 0.35, y0 + h * base - amp, x0 + w * 0.6, y0 + h * base + amp,
+                        x0 + w, y0 + h * base - amp * 0.6)
+            p.drawPath(rim)
+            p.setPen(Qt.NoPen)
+
+        # bubbles
+        for b in self.bubbles:
+            bx, by = b.pos(self._t)
+            c = QPointF(bx + x0, by + y0)
+            g = QRadialGradient(c, b.r)
+            g.setColorAt(0.0, QColor(255, 255, 255, 10))
+            g.setColorAt(0.72, QColor(255, 255, 255, 35))
+            g.setColorAt(0.93, QColor(255, 255, 255, 150))
+            g.setColorAt(1.0, QColor(255, 255, 255, 0))
+            p.setBrush(g)
+            p.drawEllipse(c, b.r, b.r)
+            spec = QRadialGradient(QPointF(c.x() - b.r * 0.38, c.y() - b.r * 0.42), b.r * 0.35)
+            spec.setColorAt(0, QColor(255, 255, 255, 220))
+            spec.setColorAt(1, QColor(255, 255, 255, 0))
+            p.setBrush(spec)
+            p.drawEllipse(QPointF(c.x() - b.r * 0.38, c.y() - b.r * 0.42), b.r * 0.35, b.r * 0.35)
+
+        # glass top-band sheen across the title area
+        sheen = QLinearGradient(0, y0, 0, y0 + 46)
+        sheen.setColorAt(0, QColor(255, 255, 255, 120))
+        sheen.setColorAt(1, QColor(255, 255, 255, 0))
+        p.fillRect(QRectF(x0, y0, w, 46), sheen)
+
+        # window rim
+        p.setClipping(False)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 200), 1.2))
+        p.drawRoundedRect(body.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
+        p.setPen(QPen(QColor(10, 80, 140, 110), 1))
+        p.drawRoundedRect(body.adjusted(-0.5, -0.5, 0.5, 0.5), radius + 0.5, radius + 0.5)
+
+    # -------------------------------------------------------- window dragging
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and e.position().y() < SHADOW + 48:
+            handle = self.windowHandle()
+            if handle:
+                handle.startSystemMove()
+        fw = QApplication.focusWidget()
+        if fw:
+            fw.clearFocus()
+        super().mousePressEvent(e)
+
+    def closeEvent(self, e):
+        save_cfg(self.cfg)
+        self.engine.shutdown()
+        super().closeEvent(e)
+
+
+def main():
+    if sys.platform == "win32":
+        try:  # 1 ms timer resolution for accurate fast clicking
+            import ctypes
+            ctypes.windll.winmm.timeBeginPeriod(1)
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AeroClick")
+        except Exception:
+            pass
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    font = QFont()
+    font.setFamilies(["Segoe UI", "Frutiger", "Myriad Pro", "Helvetica Neue",
+                      "Ubuntu", "Noto Sans", "DejaVu Sans"])
+    font.setPointSize(10)
+    app.setFont(font)
+    app.setStyle("Fusion")
+    app.setStyleSheet(QSS)
+    w = AeroClick()
+    w.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

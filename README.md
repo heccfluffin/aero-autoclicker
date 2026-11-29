@@ -1,0 +1,50 @@
+# AeroClick ✨
+
+![AeroClick](preview.png)
+
+A glossy, bubbly **Frutiger Aero** autoclicker + key holder (sky gradients, glass panels, floating bubbles, a big shiny orb button).
+
+## Run it
+
+```
+pip install -r requirements.txt
+python aero_clicker.py
+```
+
+On Windows you can also just double-click `run_windows.bat`.
+
+### Making `AeroClick.exe`
+
+On Windows (with Python from python.org installed), double-click **`build_exe.bat`**.
+After a minute or two you get `dist\AeroClick.exe`, a single portable file with the orb icon.
+
+Or push this folder to a GitHub repo: `.github/workflows/build-exe.yml` builds the exe on
+GitHub's Windows machines and attaches it to the run (Actions tab → latest run → Artifacts).
+
+## What it does
+
+**Clicker tab**
+- Interval in h / m / s / ms (shows live CPS), plus optional random ± jitter
+- Left / Middle / Right button, single or double click
+- Run forever or stop after N clicks
+- Click at the cursor, or at a fixed X/Y (**Pick** gives you 3 seconds to hover the spot)
+- Hotkey (default **F6**) in **Toggle** mode (tap to start/stop) or **Hold** mode (clicks only while you hold it)
+
+**Key Hold tab**
+- Hold a keyboard key **or** a mouse button (LMB/RMB/MMB) down until you stop it: AFK walking, auto-run, mining...
+- Or **Spam** it at an interval
+- Its own hotkey (default **F7**), also Toggle or Hold
+
+**Settings**
+- Always on top, minimize on start, floating-bubble animation on/off
+- Start delay, **panic key** (default **F8**, stops everything and releases held keys), window opacity
+- Reset to defaults. Everything autosaves to `~/.aeroclick.json`
+
+Click any key button (F6, W, ...) and press a new key to rebind it (Esc cancels).
+The clicker never clicks on AeroClick's own window, so you can always stop it with the orb.
+
+## Platform notes
+- **Windows**: works out of the box.
+- **macOS**: give your terminal / Python *Accessibility* and *Input Monitoring* permission (System Settings → Privacy & Security).
+- **Linux**: works on X11. Pure Wayland sessions block global input hooks, so use an X11 session (or XWayland apps only).
+- Some games with anti-cheat ignore synthetic input or ban autoclickers. Check the rules before using it online!
