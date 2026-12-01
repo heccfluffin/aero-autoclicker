@@ -33,9 +33,9 @@ from PySide6.QtGui import (QColor, QFont, QIcon, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPixmap, QRadialGradient, QRegion)
 from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QApplication,
                                QButtonGroup, QFrame, QGraphicsDropShadowEffect,
-                               QGridLayout, QHBoxLayout, QLabel, QPushButton,
+                               QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
                                QSizePolicy, QSlider, QSpinBox, QStackedWidget,
-                               QVBoxLayout, QWidget)
+                               QSystemTrayIcon, QVBoxLayout, QWidget)
 
 try:
     from pynput import keyboard, mouse
@@ -64,6 +64,8 @@ DEFAULTS = {
     "app": {
         "on_top": True, "bubbles": True, "delay_ms": 0,
         "panic": "key:f8", "minimize": False, "opacity": 100,
+        "tray": True, "close_to_tray": True, "block_side": True,
+        "tray_tip_shown": False,
     },
 }
 
@@ -135,6 +137,17 @@ def key_to_spec(key) -> str | None:
     return None
 
 
+# mouse buttons usable as hotkeys (left/right would be chaos). Linux calls the
+# side buttons button8/button9, Windows calls them x1/x2.
+MOUSE_HOTKEYS = {"x1": "x1", "button8": "x1", "x2": "x2", "button9": "x2", "middle": "middle"}
+MOUSE_LABELS = {"x1": "Mouse 4", "x2": "Mouse 5", "middle": "Middle Click"}
+
+
+def mouse_to_spec(button) -> str | None:
+    name = MOUSE_HOTKEYS.get(getattr(button, "name", ""))
+    return "mouse:" + name if name else None
+
+
 def spec_to_key(spec: str):
     kind, _, val = spec.partition(":")
     if kind == "key":
@@ -154,6 +167,8 @@ def spec_label(spec: str | None) -> str:
         return val.upper() if len(val) <= 3 else val.replace("_", " ").title()
     if kind == "char":
         return val.upper()
+    if kind == "mouse":
+        return MOUSE_LABELS.get(val, val)
     return f"Key #{val}"
 
 
@@ -176,6 +191,7 @@ class Engine(QObject):
         self._key_stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._injecting: set[str] = set()
+        self.capturing = False         # UI is waiting for a key/button to bind
         self.ok = keyboard is not None
         if not self.ok:
             return
@@ -190,6 +206,13 @@ class Engine(QObject):
         self.listener.daemon = True
         self.listener.start()
 
+        mkwargs = {}
+        if sys.platform == "win32":
+            mkwargs["win32_event_filter"] = self._win_mouse_filter
+        self.mlistener = mouse.Listener(on_click=self._on_click, **mkwargs)
+        self.mlistener.daemon = True
+        self.mlistener.start()
+
     # ---- listener thread ---------------------------------------------------
     def _spec(self, key):
         if not isinstance(key, keyboard.Key):
@@ -200,15 +223,44 @@ class Engine(QObject):
         spec = key_to_spec(key)
         return None if spec in self._injecting else spec
 
-    def _on_press(self, key):
-        spec = self._spec(key)
+    def _on_press(self, key, injected=False):
+        spec = None if injected else self._spec(key)
         if spec:
             self.key_event.emit(spec, True)
 
-    def _on_release(self, key):
-        spec = self._spec(key)
+    def _on_release(self, key, injected=False):
+        spec = None if injected else self._spec(key)
         if spec:
             self.key_event.emit(spec, False)
+
+    def _on_click(self, x, y, button, pressed, injected=False):
+        spec = None if injected else mouse_to_spec(button)
+        if spec and spec not in self._injecting:
+            self.key_event.emit(spec, pressed)
+
+    def bound_specs(self) -> set:
+        c = self.cfg
+        return {c["click"]["hotkey"], c["key"]["hotkey"], c["app"]["panic"]}
+
+    def _win_mouse_filter(self, msg, data):
+        """Windows only. Drops our own synthetic clicks, and swallows side-button
+        presses that are bound as hotkeys so Mouse 4 doesn't also go Back."""
+        suppress = False
+        try:
+            if data.flags & 0x03:          # LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED
+                return False
+            if msg in (0x020B, 0x020C) and self.cfg["app"]["block_side"]:  # XBUTTON down/up
+                which = (data.mouseData >> 16) & 0xFFFF
+                spec = {1: "mouse:x1", 2: "mouse:x2"}.get(which)
+                if spec and (self.capturing or spec in self.bound_specs()):
+                    # a suppressed event never reaches on_click, so report it here
+                    self.key_event.emit(spec, msg == 0x020B)
+                    suppress = True
+        except Exception:
+            return True
+        if suppress:
+            self.mlistener.suppress_event()   # raises; stops the event going any further
+        return True
 
     # ---- clicker -------------------------------------------------------------
     def start_clicker(self):
@@ -231,6 +283,8 @@ class Engine(QObject):
         c, stop = self.cfg["click"], self._click_stop
         buttons = {"left": mouse.Button.left, "right": mouse.Button.right,
                    "middle": mouse.Button.middle}
+        if c["button"] == "middle":
+            self._injecting.add("mouse:middle")
         try:
             delay = self.cfg["app"]["delay_ms"] / 1000
             if delay and stop.wait(delay):
@@ -256,6 +310,9 @@ class Engine(QObject):
                 if nxt > now and stop.wait(nxt - now):
                     break
         finally:
+            if c["button"] == "middle" and not (self.keyer_on and self.cfg["key"]["target"] == "middle"):
+                time.sleep(0.05)
+                self._injecting.discard("mouse:middle")
             self.clicker_on = False
             self.state_changed.emit()
 
@@ -286,6 +343,9 @@ class Engine(QObject):
                 press, release = (lambda: self.kb.press(key)), (lambda: self.kb.release(key))
             else:
                 btn = mouse.Button[k["target"]]
+                if k["target"] == "middle":
+                    spec = "mouse:middle"
+                    self._injecting.add(spec)
                 press, release = (lambda: self.ms.press(btn)), (lambda: self.ms.release(btn))
 
             if k["mode"] == "hold":
@@ -333,6 +393,7 @@ class Engine(QObject):
             t.join(timeout=0.5)
         if self.ok:
             self.listener.stop()
+            self.mlistener.stop()
 
 
 # --------------------------------------------------------------------------
@@ -429,6 +490,18 @@ QSlider::handle:horizontal {{
         stop:0 #ffffff, stop:0.6 #d4eeff, stop:1 #8fcaf0);
 }}
 
+QMenu {{
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #ffffff, stop:1 #e2f3fd);
+    border: 1px solid #7fbde3; padding: 5px;
+}}
+QMenu::item {{ padding: 6px 22px 6px 14px; border-radius: 7px; color: #0b3d5c; }}
+QMenu::item:selected {{
+    color: white;
+    background: {GLOSS_BTN.format(a="#9fe3ff", b="#45b9f2", c="#1b97dd", d="#52c7f7")};
+}}
+QMenu::item:disabled {{ color: #8fb2c6; }}
+QMenu::separator {{ height: 1px; background: #b9dcf0; margin: 4px 8px; }}
+
 QToolTip {{
     color: #0b3d5c; border: 1px solid #7fbde3; border-radius: 6px; padding: 4px;
     background: #f2fbff;
@@ -501,6 +574,17 @@ def make_logo(size=64) -> QPixmap:
     p.drawPath(arrow)
     p.end()
     return pm
+
+
+def make_tray_icon(active: bool) -> QIcon:
+    """The logo, plus a glowing green dot while something is running."""
+    pm = make_logo(64)
+    if active:
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        paint_gloss_sphere(p, QRectF(34, 34, 28, 28), QColor("#1c7a12"), QColor("#56c92a"), QColor("#d2ffa6"))
+        p.end()
+    return QIcon(pm)
 
 
 class Orb(QAbstractButton):
@@ -746,7 +830,7 @@ class BindButton(QPushButton):
         self.setObjectName("bind")
         self.setFocusPolicy(Qt.NoFocus)
         self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip("Click, then press any key (Esc cancels)")
+        self.setToolTip("Click, then press a key, or Mouse 4 / Mouse 5 / middle click (Esc cancels)")
         self.spec = None
 
     def set_spec(self, spec):
@@ -830,7 +914,9 @@ class AeroClick(QWidget):
         self._save_timer.setInterval(400)
         self._save_timer.timeout.connect(lambda: save_cfg(self.cfg))
 
+        self._quitting = False
         self._build()
+        self._build_tray()
         self.load_widgets()
         self.apply_app_settings(first=True)
 
@@ -1036,12 +1122,27 @@ class AeroClick(QWidget):
         self.bind_switch(self.sw_top, a, "on_top")
         self._row(g, "Always on top", self.sw_top)
         self.sw_min = ToggleSwitch()
-        self.sw_min.setToolTip("Minimize AeroClick when you start from the orb button")
+        self.sw_min.setToolTip("Tuck AeroClick away (to the tray if it's on) when you start from the orb")
         self.bind_switch(self.sw_min, a, "minimize")
-        self._row(g, "Minimize on start", self.sw_min)
+        self._row(g, "Hide on start", self.sw_min)
         self.sw_bub = ToggleSwitch()
         self.bind_switch(self.sw_bub, a, "bubbles")
         self._row(g, "Floating bubbles", self.sw_bub)
+        self.sw_tray = ToggleSwitch()
+        self.sw_tray.setToolTip("Show AeroClick in the system tray, with quick start/stop controls")
+        self.bind_switch(self.sw_tray, a, "tray")
+        self._row(g, "Tray icon", self.sw_tray)
+        self.sw_ctray = ToggleSwitch()
+        self.sw_ctray.setToolTip("The × button hides AeroClick to the tray instead of quitting.\n"
+                                 "Quit from the tray menu.")
+        self.bind_switch(self.sw_ctray, a, "close_to_tray")
+        self._row(g, "Close to tray", self.sw_ctray)
+        self.sw_side = ToggleSwitch()
+        self.sw_side.setToolTip("When Mouse 4/5 is a hotkey, stop it from also doing its normal\n"
+                                "thing (like Back/Forward in your browser)")
+        self.bind_switch(self.sw_side, a, "block_side")
+        if sys.platform == "win32":  # only Windows lets us swallow the click
+            self._row(g, "Block side-button\nnormal action", self.sw_side)
 
         self.sp_delay = spin(0, 60_000, 84, " ms")
         self.sp_delay.setToolTip("Wait this long after starting before the first click/press")
@@ -1062,10 +1163,9 @@ class AeroClick(QWidget):
 
         lay.addSpacing(6)
         about = label(
-            "<b>How hotkeys work</b><br>"
-            "Hotkeys are global: they work even when AeroClick isn't focused. "
-            "<i>Toggle</i> = tap to start/stop, <i>Hold</i> = runs only while you hold it.<br>"
-            "The clicker never clicks on AeroClick's own window, so the orb can always stop it.",
+            "Hotkeys are global and can be keys or Mouse 4 / 5 / middle click. "
+            "<i>Toggle</i> = tap to start/stop, <i>Hold</i> = runs while held. "
+            "The clicker never clicks AeroClick itself, so the orb can always stop it.",
             "hint")
         about.setWordWrap(True)
         lay.addWidget(about)
@@ -1105,6 +1205,9 @@ class AeroClick(QWidget):
 
     def bind_bind(self, w, section, key):
         def setter(spec):
+            if (section, key) == ("key", "key") and spec.startswith("mouse:"):
+                self.flash("For mouse buttons, pick LMB / RMB / MMB as the target")
+                return
             clash = self.conflict(spec, (section, key))
             if clash:
                 self.flash(f"{spec_label(spec)} is already used for {clash}")
@@ -1128,6 +1231,11 @@ class AeroClick(QWidget):
         for s, name in slots.items():
             if s != slot and self.cfg[s[0]][s[1]] == spec:
                 return name
+        if spec == "mouse:middle":  # can't be a hotkey and something we click/hold
+            if self.cfg["click"]["button"] == "middle":
+                return "the clicker's button"
+            if self.cfg["key"]["target"] == "middle":
+                return "the held button"
         return None
 
     def update_derived(self):
@@ -1158,6 +1266,8 @@ class AeroClick(QWidget):
             self.bubble_timer.start()
         elif not a["bubbles"]:
             self.bubble_timer.stop()
+        self.tray.setVisible(a["tray"] and QSystemTrayIcon.isSystemTrayAvailable())
+        self.sw_ctray.setEnabled(a["tray"])
 
     def reset_defaults(self):
         self.engine.stop_all()
@@ -1179,11 +1289,13 @@ class AeroClick(QWidget):
         if fw:
             fw.clearFocus()  # don't let the key also type into a spinbox
         self.capture = (btn, setter)
+        self.engine.capturing = True
         btn.set_capturing(True)
 
     def end_capture(self, spec):
         btn, setter = self.capture
         self.capture = None
+        self.engine.capturing = False
         btn.set_capturing(False)
         if spec != "key:esc":
             setter(spec)
@@ -1254,12 +1366,21 @@ class AeroClick(QWidget):
         else:
             self.start(which)
             if from_ui and self.cfg["app"]["minimize"]:
-                self.showMinimized()
+                self.hide() if self.tray.isVisible() else self.showMinimized()
 
     def refresh_state(self):
         e = self.engine
         self.orb_click.set_running(e.clicker_on and not e._click_stop.is_set())
         self.orb_key.set_running(e.keyer_on and not e._key_stop.is_set())
+        if hasattr(self, "tray"):
+            c_on, k_on = self.orb_click.running, self.orb_key.running
+            self.act_click.setText("Stop clicker" if c_on else "Start clicker")
+            self.act_key.setText("Stop key hold" if k_on else "Start key hold")
+            self.act_stop.setEnabled(c_on or k_on)
+            active = c_on or k_on
+            if active != getattr(self, "_tray_active", None):
+                self._tray_active = active
+                self.tray.setIcon(self._tray_icons[active])
         self.refresh_status()
 
     def flash(self, msg, secs=2.5):
@@ -1289,6 +1410,10 @@ class AeroClick(QWidget):
             txt, col = f"Hover your target… capturing in {self._pick_left}", "#f0a92e"
         self.status_text.setText(txt)
         self.status_dot.setPixmap(self._dot(col))
+        tip = f"{APP_NAME}: {txt}"
+        if hasattr(self, "tray") and tip != getattr(self, "_tray_tip", None):
+            self._tray_tip = tip
+            self.tray.setToolTip(tip)
         # keep the engine's idea of "our own window" up to date (in pynput coords)
         g = self.geometry()
         dpr = self.devicePixelRatioF() if sys.platform == "win32" else 1.0
@@ -1466,10 +1591,60 @@ class AeroClick(QWidget):
             fw.clearFocus()
         super().mousePressEvent(e)
 
+    # -------------------------------------------------------- system tray
+    def _build_tray(self):
+        self._tray_icons = {False: make_tray_icon(False), True: make_tray_icon(True)}
+        self.tray = QSystemTrayIcon(self._tray_icons[False], self)
+        self._tray_active = False
+        menu = QMenu(self)
+        self.act_show = menu.addAction("Show AeroClick")
+        self.act_show.triggered.connect(self.toggle_window)
+        menu.addSeparator()
+        self.act_click = menu.addAction("Start clicker", lambda: self.toggle("click"))
+        self.act_key = menu.addAction("Start key hold", lambda: self.toggle("key"))
+        self.act_stop = menu.addAction("Stop everything", self.engine.stop_all)
+        menu.addSeparator()
+        menu.addAction("Quit AeroClick", self.quit_app)
+        menu.aboutToShow.connect(
+            lambda: self.act_show.setText("Hide AeroClick" if self.isVisible() else "Show AeroClick"))
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._tray_clicked)
+
+    def _tray_clicked(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.toggle_window()
+
+    def show_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def toggle_window(self):
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self.show_window()
+
+    def quit_app(self):
+        self._quitting = True
+        self.close()
+
     def closeEvent(self, e):
+        a = self.cfg["app"]
+        if not self._quitting and a["close_to_tray"] and self.tray.isVisible():
+            e.ignore()
+            self.hide()
+            if not a["tray_tip_shown"]:
+                a["tray_tip_shown"] = True
+                self._save_timer.start()
+                self.tray.showMessage(APP_NAME, "Still here in the tray, and your hotkeys still work! "
+                                      "Right-click the icon to quit.", self._tray_icons[False], 4000)
+            return
         save_cfg(self.cfg)
         self.engine.shutdown()
-        super().closeEvent(e)
+        self.tray.hide()
+        e.accept()
+        QApplication.quit()
 
 
 def main():
@@ -1482,6 +1657,7 @@ def main():
             pass
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setQuitOnLastWindowClosed(False)  # hiding to the tray must not quit
     font = QFont()
     font.setFamilies(["Segoe UI", "Frutiger", "Myriad Pro", "Helvetica Neue",
                       "Ubuntu", "Noto Sans", "DejaVu Sans"])
@@ -1494,9 +1670,15 @@ def main():
     smoke = os.environ.get("AEROCLICK_SMOKETEST")
     if smoke:  # used by CI: prove the built exe really starts, then quit
         def done():
-            Path(smoke).write_text("ok" if w.engine.ok else f"input backend failed: {PYNPUT_ERROR}", "utf-8")
-            w.close()
-            app.quit()
+            e = w.engine
+            if not e.ok:
+                result = f"input backend failed: {PYNPUT_ERROR}"
+            elif not (e.listener.is_alive() and e.mlistener.is_alive()):
+                result = "a global input hook did not start"
+            else:
+                result = "ok"
+            Path(smoke).write_text(result, "utf-8")
+            w.quit_app()
         QTimer.singleShot(2500, done)
     sys.exit(app.exec())
 
