@@ -20,6 +20,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import random
 import sys
 import threading
@@ -1490,6 +1491,13 @@ def main():
     app.setStyleSheet(QSS)
     w = AeroClick()
     w.show()
+    smoke = os.environ.get("AEROCLICK_SMOKETEST")
+    if smoke:  # used by CI: prove the built exe really starts, then quit
+        def done():
+            Path(smoke).write_text("ok" if w.engine.ok else f"input backend failed: {PYNPUT_ERROR}", "utf-8")
+            w.close()
+            app.quit()
+        QTimer.singleShot(2500, done)
     sys.exit(app.exec())
 
 
