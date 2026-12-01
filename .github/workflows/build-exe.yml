@@ -1,7 +1,13 @@
 name: Build AeroClick.exe
 on:
   push:
+    branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
+
+permissions:
+  contents: write   # needed to publish releases
+
 jobs:
   build:
     runs-on: windows-latest
@@ -21,3 +27,20 @@ jobs:
         with:
           name: AeroClick
           path: dist/AeroClick.exe
+
+      # Pushing a tag like v1.0.0 publishes a Release with the exe attached
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: AeroClick ${{ github.ref_name }}
+          files: dist/AeroClick.exe
+          body: |
+            ## ✨ AeroClick ${{ github.ref_name }}
+
+            Download **AeroClick.exe** below and run it, no install needed.
+
+            **Hotkeys:** F6 clicker · F7 key hold · F8 panic (stop everything). All rebindable.
+
+            > Windows may show *"Windows protected your PC"* because the exe isn't code-signed.
+            > Click **More info → Run anyway**.

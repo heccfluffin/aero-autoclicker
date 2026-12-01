@@ -4,7 +4,11 @@
 
 A glossy, bubbly **Frutiger Aero** autoclicker + key holder (sky gradients, glass panels, floating bubbles, a big shiny orb button).
 
-## Run it
+## Download
+
+Grab **AeroClick.exe** from the [latest release](https://github.com/heccfluffin/aero-autoclicker/releases/latest). No install needed.
+
+## Run from source
 
 ```
 pip install -r requirements.txt
@@ -18,8 +22,12 @@ On Windows you can also just double-click `run_windows.bat`.
 On Windows (with Python from python.org installed), double-click **`build_exe.bat`**.
 After a minute or two you get `dist\AeroClick.exe`, a single portable file with the orb icon.
 
-Or push this folder to a GitHub repo: `.github/workflows/build-exe.yml` builds the exe on
-GitHub's Windows machines and attaches it to the run (Actions tab → latest run → Artifacts).
+Or let GitHub do it: every push to `main` builds the exe (Actions tab → run → Artifacts), and pushing
+a version tag publishes a Release with the exe attached:
+
+```
+git tag v1.0.1 && git push origin v1.0.1
+```
 
 ## What it does
 
