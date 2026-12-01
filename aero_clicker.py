@@ -418,27 +418,29 @@ class Engine(QObject):
             delay = self.cfg["app"]["delay_ms"] / 1000
             if delay and stop.wait(delay):
                 return
-            if c["turbo"]:
-                self._turbo_loop(c)
-                return
+            per_click = 2 if c["type"] == "double" else 1
             nxt = time.perf_counter()
             while not stop.is_set():
-                if c["pos"] == "fixed":
-                    self.ms.position = (c["x"], c["y"])
-                # never click our own window, so the Stop orb can't stop itself
-                if not self._over_own_window():
-                    self._click(c["button"], 2 if c["type"] == "double" else 1)
-                    self.clicks += 1
+                # Send every click that's due. Timers often wake up late (a few ms on
+                # many PCs), so one click per wake-up would cap short intervals far below
+                # their target; batching keeps the real rate on target.
+                now = time.perf_counter()
+                due = 0
+                while nxt <= now and due < 500:
+                    due += 1
+                    nxt += self._step(c)
+                if nxt < now - 0.1:  # way behind (PC froze for a moment): start fresh, no burst
+                    nxt = now + self._step(c)
+                if due:
+                    if c["repeat"] == "count":
+                        due = min(due, c["count"] - self.clicks)
+                    if c["pos"] == "fixed":
+                        self.ms.position = (c["x"], c["y"])
+                    # never click our own window, so the Stop orb can't stop itself
+                    if not self._over_own_window():
+                        self.clicks += self._click(c["button"], due * per_click) // per_click
                     if c["repeat"] == "count" and self.clicks >= c["count"]:
                         break
-                step = interval_seconds(c)
-                if c["jitter"]:
-                    j = c["jitter"] / 1000
-                    step = max(0.001, step + random.uniform(-j, j))
-                nxt += step
-                now = time.perf_counter()
-                if nxt < now - step:   # fell way behind (system hiccup): don't burst
-                    nxt = now
                 if self._sleep_until(nxt):
                     break
         finally:
@@ -450,29 +452,15 @@ class Engine(QObject):
             self.clicker_on = False
             self.state_changed.emit()
 
-    def _turbo_loop(self, c):
-        """Every millisecond, send however many clicks are due, all in one batch."""
-        start = time.perf_counter()
-        per_click = 2 if c["type"] == "double" else 1
-        sent = 0
-        while True:
-            cps = max(1, c["turbo_cps"])
-            due = int((time.perf_counter() - start) * cps) - sent
-            if due > 500:  # fell behind (PC can't keep up): forget the debt instead of bursting
-                sent += due - 500
-                due = 500
-            if due > 0:
-                if c["repeat"] == "count":
-                    due = min(due, c["count"] - self.clicks)
-                if c["pos"] == "fixed":
-                    self.ms.position = (c["x"], c["y"])
-                if not self._over_own_window():
-                    self.clicks += self._click(c["button"], due * per_click) // per_click
-                sent += due
-                if c["repeat"] == "count" and self.clicks >= c["count"]:
-                    return
-            if self._sleep_until(time.perf_counter() + max(0.001, 1 / cps)):
-                return
+    @staticmethod
+    def _step(c) -> float:
+        if c["turbo"]:
+            return 1 / max(1, c["turbo_cps"])
+        step = interval_seconds(c)
+        if c["jitter"]:
+            j = c["jitter"] / 1000
+            step = max(0.001, step + random.uniform(-j, j))
+        return step
 
     # ---- key holder -----------------------------------------------------------
     def start_keyer(self):
