@@ -48,6 +48,16 @@ jobs:
           }
           "Single exe: {0:N1} MB" -f ((Get-Item dist\AeroClick.exe).Length / 1MB)
 
+      - name: Speed benchmark (clicks sent vs received by a test window)
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "bench.txt"
+          $env:AEROCLICK_BENCH = $out
+          $p = Start-Process dist-portable\AeroClick\AeroClick.exe -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "benchmark hung" }
+          if (-not (Test-Path $out)) { throw "benchmark produced no results (exit code $($p.ExitCode))" }
+          Get-Content $out
+
       - name: Update test (installed copy updates itself to a fake v99 and restarts)
         shell: pwsh
         run: |

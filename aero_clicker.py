@@ -51,7 +51,7 @@ except Exception as exc:  # no display / unsupported platform (e.g. pure Wayland
     PYNPUT_ERROR = str(exc)
 
 APP_NAME = "AeroClick"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 GITHUB_REPO = "heccfluffin/aero-autoclicker"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -65,6 +65,7 @@ DEFAULTS = {
         "repeat": "forever", "count": 100,
         "pos": "cursor", "x": 0, "y": 0,
         "trigger": "toggle", "hotkey": "key:f6",
+        "turbo": False, "turbo_cps": 5000,
     },
     "key": {
         "target": "key", "key": "char:w",
@@ -223,6 +224,49 @@ def base_label(spec: str) -> str:
 
 
 # --------------------------------------------------------------------------
+# Fast clicks: on Windows, send many press/release pairs in ONE SendInput call
+# --------------------------------------------------------------------------
+_send_input = None
+if sys.platform == "win32":
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _MOUSEINPUT(ctypes.Structure):
+            _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                        ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+        class _INPUT(ctypes.Structure):  # MOUSEINPUT is the biggest member of the real union
+            _fields_ = [("type", wintypes.DWORD), ("mi", _MOUSEINPUT)]
+
+        if ctypes.sizeof(_INPUT) == (40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28):
+            _send_input = ctypes.windll.user32.SendInput
+            _send_input.argtypes = (wintypes.UINT, ctypes.c_void_p, ctypes.c_int)
+            _send_input.restype = wintypes.UINT
+    except Exception:
+        _send_input = None
+
+_CLICK_FLAGS = {"left": (0x02, 0x04), "right": (0x08, 0x10), "middle": (0x20, 0x40)}
+_batches: dict = {}
+
+
+def send_clicks_win(button: str, n: int) -> int:
+    """n clicks (press+release pairs) in one call. Returns how many went through."""
+    key = (button, n)
+    arr = _batches.get(key)
+    if arr is None:
+        down, up = _CLICK_FLAGS[button]
+        arr = (_INPUT * (2 * n))()
+        for i in range(n):
+            arr[2 * i].mi.dwFlags = down
+            arr[2 * i + 1].mi.dwFlags = up
+        if len(_batches) > 64:
+            _batches.clear()
+        _batches[key] = arr
+    return _send_input(2 * n, arr, ctypes.sizeof(_INPUT)) // 2
+
+
+# --------------------------------------------------------------------------
 # Engine: global hotkey listener + worker threads (no UI in here)
 # --------------------------------------------------------------------------
 class Engine(QObject):
@@ -256,12 +300,19 @@ class Engine(QObject):
         self.listener.daemon = True
         self.listener.start()
 
+        self._start_mouse_hook()
+
+    def _start_mouse_hook(self):
         mkwargs = {}
         if sys.platform == "win32":
             mkwargs["win32_event_filter"] = self._win_mouse_filter
         self.mlistener = mouse.Listener(on_click=self._on_click, **mkwargs)
         self.mlistener.daemon = True
         self.mlistener.start()
+        self.mouse_hook_paused = False
+
+    def mouse_hotkeys_bound(self) -> bool:
+        return any(b.startswith("mouse:") for b in self.bound_bases())
 
     # ---- listener thread ---------------------------------------------------
     def _spec(self, key):
@@ -329,15 +380,45 @@ class Engine(QObject):
         px, py = self.ms.position
         return x <= px < x + w and y <= py < y + h
 
+    def _sleep_until(self, deadline: float) -> bool:
+        """Precise wait that stays stoppable. Returns True if we were told to stop."""
+        stop = self._click_stop
+        while True:
+            remaining = deadline - time.perf_counter()
+            if stop.is_set():
+                return True
+            if remaining <= 0:
+                return False
+            if remaining > 0.05:
+                stop.wait(remaining - 0.03)
+            else:  # high-resolution timer on Windows (Python 3.11+), sub-ms precise
+                time.sleep(remaining)
+
+    def _click(self, button: str, n: int) -> int:
+        if _send_input is not None:
+            return send_clicks_win(button, n)
+        b = {"left": mouse.Button.left, "right": mouse.Button.right, "middle": mouse.Button.middle}[button]
+        for _ in range(n):
+            self.ms.click(b)
+        return n
+
     def _click_loop(self):
         c, stop = self.cfg["click"], self._click_stop
-        buttons = {"left": mouse.Button.left, "right": mouse.Button.right,
-                   "middle": mouse.Button.middle}
         if c["button"] == "middle":
             self._injecting.add("mouse:middle")
+        # Turbo floods the system with input: our own Python mouse hook would see every
+        # single click and could lag the whole mouse, so it sits out (unless a hotkey
+        # needs it to stop us).
+        paused_hook = c["turbo"] and self.ok and not self.mouse_hotkeys_bound()
+        if paused_hook:
+            self.mlistener.stop()
+            self.mouse_hook_paused = True
         try:
             delay = self.cfg["app"]["delay_ms"] / 1000
             if delay and stop.wait(delay):
+                return
+            if c["turbo"]:
+                self._turbo_loop(c)
                 return
             nxt = time.perf_counter()
             while not stop.is_set():
@@ -345,7 +426,7 @@ class Engine(QObject):
                     self.ms.position = (c["x"], c["y"])
                 # never click our own window, so the Stop orb can't stop itself
                 if not self._over_own_window():
-                    self.ms.click(buttons[c["button"]], 2 if c["type"] == "double" else 1)
+                    self._click(c["button"], 2 if c["type"] == "double" else 1)
                     self.clicks += 1
                     if c["repeat"] == "count" and self.clicks >= c["count"]:
                         break
@@ -357,14 +438,40 @@ class Engine(QObject):
                 now = time.perf_counter()
                 if nxt < now - step:   # fell way behind (system hiccup): don't burst
                     nxt = now
-                if nxt > now and stop.wait(nxt - now):
+                if self._sleep_until(nxt):
                     break
         finally:
+            if paused_hook:
+                self._start_mouse_hook()
             if c["button"] == "middle" and not (self.keyer_on and self.cfg["key"]["target"] == "middle"):
                 time.sleep(0.05)
                 self._injecting.discard("mouse:middle")
             self.clicker_on = False
             self.state_changed.emit()
+
+    def _turbo_loop(self, c):
+        """Every millisecond, send however many clicks are due, all in one batch."""
+        start = time.perf_counter()
+        per_click = 2 if c["type"] == "double" else 1
+        sent = 0
+        while True:
+            cps = max(1, c["turbo_cps"])
+            due = int((time.perf_counter() - start) * cps) - sent
+            if due > 500:  # fell behind (PC can't keep up): forget the debt instead of bursting
+                sent += due - 500
+                due = 500
+            if due > 0:
+                if c["repeat"] == "count":
+                    due = min(due, c["count"] - self.clicks)
+                if c["pos"] == "fixed":
+                    self.ms.position = (c["x"], c["y"])
+                if not self._over_own_window():
+                    self.clicks += self._click(c["button"], due * per_click) // per_click
+                sent += due
+                if c["repeat"] == "count" and self.clicks >= c["count"]:
+                    return
+            if self._sleep_until(time.perf_counter() + max(0.001, 1 / cps)):
+                return
 
     # ---- key holder -----------------------------------------------------------
     def start_keyer(self):
@@ -580,12 +687,24 @@ class Updater(QObject):
     def check(self, manual=False):
         threading.Thread(target=self._check, args=(manual,), daemon=True).start()
 
+    @staticmethod
+    def asset_name() -> str:
+        return "AeroClick-portable.zip" if install_mode() == "onedir" else "AeroClick.exe"
+
+    def _fetch_latest(self) -> dict:
+        with self._open(os.environ.get("AEROCLICK_RELEASES_URL", RELEASES_API)) as r:
+            return json.load(r)
+
+    def _asset(self, data):
+        return next((a for a in data.get("assets", []) if a.get("name") == self.asset_name()), None)
+
     def _check(self, manual):
         try:
-            with self._open(os.environ.get("AEROCLICK_RELEASES_URL", RELEASES_API)) as r:
-                data = json.load(r)
+            data = self._fetch_latest()
             tag = data.get("tag_name", "")
-            if version_tuple(tag) > version_tuple(APP_VERSION):
+            # a fresh release has no downloads for a few minutes while they build:
+            # only offer it once the file this install needs is actually there
+            if version_tuple(tag) > version_tuple(APP_VERSION) and self._asset(data):
                 self.latest = data
                 self.found.emit(tag.lstrip("vV"))
             elif manual:
@@ -603,8 +722,14 @@ class Updater(QObject):
     def _install(self):
         try:
             mode = install_mode()
-            name = "AeroClick-portable.zip" if mode == "onedir" else "AeroClick.exe"
-            asset = next(a for a in self.latest.get("assets", []) if a.get("name") == name)
+            name = self.asset_name()
+            try:  # re-read the release: it may have changed since we last checked
+                self.latest = self._fetch_latest()
+            except Exception:
+                pass
+            asset = self._asset(self.latest)
+            if not asset:
+                raise OSError(f"the new release doesn't have {name} yet, try again in a few minutes")
             tmp = Path(tempfile.mkdtemp(prefix="aeroclick-update-"))
             download = tmp / name
             with self._open(asset["browser_download_url"], timeout=60) as r, open(download, "wb") as f:
@@ -635,7 +760,7 @@ class Updater(QObject):
             self.ready.emit()
         except Exception as exc:
             self.busy = False
-            self.failed.emit(str(exc))
+            self.failed.emit(str(exc) or type(exc).__name__)
 
 
 # --------------------------------------------------------------------------
@@ -1316,6 +1441,18 @@ class AeroClick(QWidget):
         self.bind_spin(self.sp_jit, c, "jitter")
         self._row(g, "Random ±", self.sp_jit, self.cps_label)
 
+        self.sw_turbo = ToggleSwitch()
+        self.sw_turbo.setToolTip(
+            "⚡ For fun: ignores the interval and sends clicks in batches, up to 50,000 per second.\n"
+            "Most apps can't receive anywhere near that, so expect lag while the extra\n"
+            "clicks queue up. Mouse-button hotkeys pause while it runs, unless one of\n"
+            "your hotkeys IS a mouse button. Keyboard hotkeys + panic key always work.")
+        self.sw_turbo.toggled.connect(lambda v: self.set(c, "turbo", v))
+        self._loaders.append(lambda: (self.sw_turbo.setChecked(self.cfg[c]["turbo"]), self.sw_turbo.snap()))
+        self.sp_turbo = spin(1, 50_000, 84, " CPS")
+        self.bind_spin(self.sp_turbo, c, "turbo_cps")
+        self._row(g, "Turbo ⚡", self.sw_turbo, self.sp_turbo)
+
         self.seg_btn = Segmented([("left", "Left"), ("middle", "Middle"), ("right", "Right")])
         self.bind_seg(self.seg_btn, c, "button")
         self._row(g, "Button", self.seg_btn)
@@ -1515,6 +1652,13 @@ class AeroClick(QWidget):
         iv = interval_seconds(c)
         cps = 1 / iv
         self.cps_label.setText(f"≈ {cps:,.1f} CPS" if cps >= 1 else f"≈ 1 click / {iv:,.1f}s")
+        turbo = c["turbo"]
+        for w in (self.sp_h, self.sp_m, self.sp_s, self.sp_ms, self.sp_jit):
+            w.setEnabled(not turbo)
+        self.sp_turbo.setEnabled(turbo)
+        if turbo:
+            cps = c["turbo_cps"]
+            self.cps_label.setText(f"⚡ turbo: {cps:,} CPS")
         too_fast = cps > 100
         self.cps_label.setStyleSheet("color: #d9730d;" if too_fast else "")
         if too_fast:
@@ -2001,6 +2145,62 @@ class AeroClick(QWidget):
         QApplication.quit()
 
 
+def run_benchmark(app, w, out_path):
+    """CI only: click a small target window at several speeds, report sent vs received."""
+    class Target(QWidget):
+        count = 0
+
+        def mousePressEvent(self, e):
+            self.count += 1
+
+        def mouseDoubleClickEvent(self, e):  # Qt reports every 2nd fast press as a double-click
+            self.count += 1
+
+    target = Target()
+    target.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+    target.setStyleSheet("background: #ffd5f0;")
+    target.setGeometry(40, 40, 180, 180)
+    target.show()
+    w.move(400, 40)
+    dpr = target.devicePixelRatioF() if sys.platform == "win32" else 1.0
+    center = target.geometry().center()
+    x, y = int(center.x() * dpr), int(center.y() * dpr)
+    runs = [("1 ms interval", dict(turbo=False, ms=1)),
+            ("turbo 5,000 CPS", dict(turbo=True, turbo_cps=5000)),
+            ("turbo 20,000 CPS", dict(turbo=True, turbo_cps=20000))]
+    lines, secs = [], 2.0
+
+    def step(i=0):
+        if i == len(runs):
+            Path(out_path).write_text("\n".join(lines), "utf-8")
+            target.close()
+            w.quit_app()
+            return
+        name, params = runs[i]
+        w.cfg["click"].update(pos="fixed", x=x, y=y, button="left", type="single", repeat="forever",
+                              h=0, m=0, s=0, jitter=0, **params)
+        target.count = 0
+        w.engine.start_clicker()
+
+        def finish():
+            w.engine.stop_clicker()
+
+            def stopped():  # count "sent" only once the last batch is really out
+                if w.engine.clicker_on:
+                    QTimer.singleShot(20, stopped)
+                    return
+                sent = w.engine.clicks
+
+                def report():
+                    lines.append(f"{name:>17}: sent {sent / secs:>8,.0f}/s   received {target.count / secs:>8,.0f}/s"
+                                 f"   ({target.count:,} of {sent:,} arrived)")
+                    step(i + 1)
+                QTimer.singleShot(2500, report)  # give queued clicks time to drain
+            stopped()
+        QTimer.singleShot(int(secs * 1000), finish)
+    QTimer.singleShot(1500, step)
+
+
 def main():
     if sys.platform == "win32":
         try:  # 1 ms timer resolution for accurate fast clicking
@@ -2041,6 +2241,8 @@ def main():
     if updated_from:
         w.flash(f"Updated to v{APP_VERSION} ✨", 5)
         threading.Thread(target=cleanup_update, args=(updated_from,), daemon=True).start()
+    if os.environ.get("AEROCLICK_BENCH"):
+        run_benchmark(app, w, os.environ["AEROCLICK_BENCH"])
     smoke = os.environ.get("AEROCLICK_SMOKETEST")
     if smoke:  # used by CI to prove the built exe really works on Windows
         def report(result):

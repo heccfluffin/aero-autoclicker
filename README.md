@@ -35,6 +35,7 @@ git tag v1.0.1 && git push origin v1.0.1
 
 **Clicker tab**
 - Interval in h / m / s / ms (shows live CPS), plus optional random ± jitter
+- **Turbo ⚡** for silly speeds: batches clicks to reach thousands per second (most apps can't keep up, but it's fun)
 - Left / Middle / Right button, single or double click
 - Run forever or stop after N clicks
 - Click at the cursor, or at a fixed X/Y (**Pick** gives you 3 seconds to hover the spot)
