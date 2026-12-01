@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -692,8 +693,53 @@ class Updater(QObject):
         return "AeroClick-portable.zip" if install_mode() == "onedir" else "AeroClick.exe"
 
     def _fetch_latest(self) -> dict:
-        with self._open(os.environ.get("AEROCLICK_RELEASES_URL", RELEASES_API)) as r:
-            return json.load(r)
+        override = os.environ.get("AEROCLICK_RELEASES_URL")  # CI tests use a local fake release
+        if override:
+            with self._open(override) as r:
+                return json.load(r)
+        try:
+            with self._open(RELEASES_API) as r:
+                return json.load(r)
+        except Exception as api_error:
+            # The API allows only 60 anonymous requests/hour per internet address (shared by
+            # everyone on it). Plan B: the normal web link redirects to the newest release's page,
+            # and download links follow a fixed pattern.
+            try:
+                return self._fetch_latest_via_web()
+            except Exception:
+                raise api_error
+
+    def _fetch_latest_via_web(self) -> dict:
+        with self._open(RELEASES_PAGE) as r:
+            final_url = r.geturl()  # .../releases/tag/v1.2.3
+        tag = final_url.rstrip("/").rsplit("/tag/", 1)[-1]
+        if "/" in tag or not re.match(r"v?\d", tag):
+            raise OSError("couldn't work out the latest version")
+        base = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/"
+        return {"tag_name": tag, "via_web": True, "assets": [
+            {"name": n, "browser_download_url": base + n} for n in ("AeroClick.exe", "AeroClick-portable.zip")]}
+
+    def _asset_ready(self, data) -> bool:
+        asset = self._asset(data)
+        if not asset:
+            return False
+        if not data.get("via_web"):
+            return True
+        try:  # the web fallback guesses download links: make sure ours exists yet
+            with self._open(asset["browser_download_url"], timeout=20):
+                return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def explain(exc) -> str:
+        if isinstance(exc, urllib.error.HTTPError):
+            if exc.code in (403, 429):
+                return "GitHub says too many update checks from your connection, try again in an hour"
+            return f"GitHub answered with an error ({exc.code})"
+        if isinstance(exc, urllib.error.URLError):
+            return "couldn't connect to GitHub (offline, or blocked by a firewall?)"
+        return str(exc) or type(exc).__name__
 
     def _asset(self, data):
         return next((a for a in data.get("assets", []) if a.get("name") == self.asset_name()), None)
@@ -704,14 +750,14 @@ class Updater(QObject):
             tag = data.get("tag_name", "")
             # a fresh release has no downloads for a few minutes while they build:
             # only offer it once the file this install needs is actually there
-            if version_tuple(tag) > version_tuple(APP_VERSION) and self._asset(data):
+            if version_tuple(tag) > version_tuple(APP_VERSION) and self._asset_ready(data):
                 self.latest = data
                 self.found.emit(tag.lstrip("vV"))
             elif manual:
                 self.message.emit(f"You're up to date ✓  (v{APP_VERSION})")
-        except Exception:
+        except Exception as exc:
             if manual:
-                self.message.emit("Couldn't reach GitHub to check for updates")
+                self.message.emit(f"Couldn't check for updates: {self.explain(exc)}")
 
     def install(self):
         if self.busy or not self.latest:
@@ -740,7 +786,7 @@ class Updater(QObject):
                     done += len(chunk)
                     if total:
                         self.progress.emit(min(99, done * 100 // total))
-            if asset.get("size") and download.stat().st_size != asset["size"]:
+            if (total and done != total) or (asset.get("size") and download.stat().st_size != asset["size"]):
                 raise OSError("download was incomplete")
             if mode == "onedir":
                 with zipfile.ZipFile(download) as z:
@@ -760,7 +806,7 @@ class Updater(QObject):
             self.ready.emit()
         except Exception as exc:
             self.busy = False
-            self.failed.emit(str(exc) or type(exc).__name__)
+            self.failed.emit(self.explain(exc))
 
 
 # --------------------------------------------------------------------------
