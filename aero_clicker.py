@@ -22,14 +22,20 @@ import json
 import math
 import os
 import random
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.request
+import zipfile
 from pathlib import Path
 
 from PySide6.QtCore import (QEasingCurve, QObject, QPointF, QPropertyAnimation,
-                            QRectF, Qt, QTimer, Property, Signal)
-from PySide6.QtGui import (QColor, QFont, QIcon, QLinearGradient, QPainter,
+                            QRectF, Qt, QTimer, QUrl, Property, Signal)
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPixmap, QRadialGradient, QRegion)
 from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QApplication,
                                QButtonGroup, QFrame, QGraphicsDropShadowEffect,
@@ -45,7 +51,10 @@ except Exception as exc:  # no display / unsupported platform (e.g. pure Wayland
     PYNPUT_ERROR = str(exc)
 
 APP_NAME = "AeroClick"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
+GITHUB_REPO = "heccfluffin/aero-autoclicker"
+RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
 CONFIG_PATH = Path.home() / ".aeroclick.json"
 SHADOW = 14  # px of soft drop-shadow around the frameless window
 
@@ -66,7 +75,7 @@ DEFAULTS = {
         "on_top": True, "bubbles": True, "delay_ms": 0,
         "panic": "key:f8", "minimize": False, "opacity": 100,
         "tray": True, "close_to_tray": True, "block_side": True,
-        "tray_tip_shown": False,
+        "tray_tip_shown": False, "autostart": False, "auto_update": True,
     },
 }
 
@@ -149,6 +158,10 @@ def mouse_to_spec(button) -> str | None:
     return "mouse:" + name if name else None
 
 
+MOD_KEYS = {"ctrl": lambda: keyboard.Key.ctrl, "alt": lambda: keyboard.Key.alt,
+            "shift": lambda: keyboard.Key.shift, "win": lambda: keyboard.Key.cmd}
+
+
 def spec_to_key(spec: str):
     kind, _, val = spec.partition(":")
     if kind == "key":
@@ -158,9 +171,45 @@ def spec_to_key(spec: str):
     return keyboard.KeyCode.from_vk(int(val))
 
 
+# Combos are written as modifier prefixes on a base spec: "ctrl+shift+key:f6"
+MOD_ORDER = ("ctrl", "alt", "shift", "win")
+MOD_GROUPS = {"ctrl": "ctrl", "ctrl_l": "ctrl", "ctrl_r": "ctrl",
+              "alt": "alt", "alt_l": "alt", "alt_r": "alt", "alt_gr": "alt",
+              "shift": "shift", "shift_l": "shift", "shift_r": "shift",
+              "cmd": "win", "cmd_l": "win", "cmd_r": "win"}
+MOD_LABELS = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift",
+              "win": "Cmd" if sys.platform == "darwin" else "Win"}
+
+
+def mod_of(spec: str) -> str | None:
+    """'key:ctrl_l' -> 'ctrl'; anything that isn't a modifier key -> None."""
+    return MOD_GROUPS.get(spec[4:]) if spec.startswith("key:") else None
+
+
+def split_combo(spec: str) -> tuple[list[str], str]:
+    mods = []
+    while True:
+        for m in MOD_ORDER:
+            if spec.startswith(m + "+"):
+                mods.append(m)
+                spec = spec[len(m) + 1:]
+                break
+        else:
+            return mods, spec
+
+
+def make_combo(mods, base: str) -> str:
+    return "".join(m + "+" for m in MOD_ORDER if m in mods) + base
+
+
 def spec_label(spec: str | None) -> str:
     if not spec:
         return "none"
+    mods, base = split_combo(spec)
+    return " + ".join([MOD_LABELS[m] for m in mods] + [base_label(base)])
+
+
+def base_label(spec: str) -> str:
     kind, _, val = spec.partition(":")
     if kind == "key":
         if val in NICE_NAMES:
@@ -239,9 +288,9 @@ class Engine(QObject):
         if spec and spec not in self._injecting:
             self.key_event.emit(spec, pressed)
 
-    def bound_specs(self) -> set:
+    def bound_bases(self) -> set:
         c = self.cfg
-        return {c["click"]["hotkey"], c["key"]["hotkey"], c["app"]["panic"]}
+        return {split_combo(h)[1] for h in (c["click"]["hotkey"], c["key"]["hotkey"], c["app"]["panic"])}
 
     def _win_mouse_filter(self, msg, data):
         """Windows only. Drops our own synthetic clicks, and swallows side-button
@@ -253,7 +302,7 @@ class Engine(QObject):
             if msg in (0x020B, 0x020C) and self.cfg["app"]["block_side"]:  # XBUTTON down/up
                 which = (data.mouseData >> 16) & 0xFFFF
                 spec = {1: "mouse:x1", 2: "mouse:x2"}.get(which)
-                if spec and (self.capturing or spec in self.bound_specs()):
+                if spec and (self.capturing or spec in self.bound_bases()):
                     # a suppressed event never reaches on_click, so report it here
                     self.key_event.emit(spec, msg == 0x020B)
                     suppress = True
@@ -331,23 +380,31 @@ class Engine(QObject):
 
     def _key_loop(self):
         k, stop = self.cfg["key"], self._key_stop
-        spec = None
+        injected = set()
         held = False
         try:
             delay = self.cfg["app"]["delay_ms"] / 1000
             if delay and stop.wait(delay):
                 return
             if k["target"] == "key":
-                spec = k["key"]
-                key = spec_to_key(spec)
-                self._injecting.add(spec)
-                press, release = (lambda: self.kb.press(key)), (lambda: self.kb.release(key))
+                mods, base = split_combo(k["key"])
+                keys = [MOD_KEYS[m]() for m in mods] + [spec_to_key(base)]
+                # our own presses must never look like the user's hotkeys
+                injected = {base} | {"key:" + n for n, g in MOD_GROUPS.items() if g in mods}
+
+                def press():
+                    for key in keys:
+                        self.kb.press(key)
+
+                def release():
+                    for key in reversed(keys):
+                        self.kb.release(key)
             else:
                 btn = mouse.Button[k["target"]]
                 if k["target"] == "middle":
-                    spec = "mouse:middle"
-                    self._injecting.add(spec)
+                    injected = {"mouse:middle"}
                 press, release = (lambda: self.ms.press(btn)), (lambda: self.ms.release(btn))
+            self._injecting |= injected
 
             if k["mode"] == "hold":
                 press()
@@ -371,9 +428,9 @@ class Engine(QObject):
                     release()
                 except Exception:
                     pass
-            if spec:
-                time.sleep(0.05)  # let our own release event pass the listener first
-                self._injecting.discard(spec)
+            if injected:
+                time.sleep(0.05)  # let our own release events pass the listener first
+                self._injecting -= injected
             self.keyer_on = False
             self.state_changed.emit()
 
@@ -395,6 +452,190 @@ class Engine(QObject):
         if self.ok:
             self.listener.stop()
             self.mlistener.stop()
+
+
+# --------------------------------------------------------------------------
+# Start with Windows
+# --------------------------------------------------------------------------
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def launch_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --startup'
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    return f'"{pyw if pyw.exists() else sys.executable}" "{Path(__file__).resolve()}" --startup'
+
+
+def set_autostart(on: bool) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, launch_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, APP_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception:  # never let a registry hiccup crash the app
+        return False
+
+
+# --------------------------------------------------------------------------
+# Updater
+#
+# Protocol (every future version must keep supporting it!):
+#   1. the running app downloads the new build into a temp folder
+#   2. it launches the NEW exe:  --finish-update <target> <pids> <tempdir>
+#      and quits
+#   3. the new exe waits for the old processes to exit, copies itself over
+#      <target> (the old .exe, or the portable folder), then launches the
+#      installed copy with:  --updated <tempdir>
+#   4. that instance deletes <tempdir>
+# --------------------------------------------------------------------------
+def version_tuple(v: str) -> tuple:
+    return tuple(int(n) for n in re.findall(r"\d+", v)[:3]) or (0,)
+
+
+def install_mode() -> str | None:
+    """'onefile' or 'onedir' for Windows builds; None when running from source."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return None
+    exe_dir = Path(sys.executable).resolve().parent
+    meipass = Path(getattr(sys, "_MEIPASS", exe_dir)).resolve()
+    return "onedir" if meipass in (exe_dir, exe_dir / "_internal") else "onefile"
+
+
+def _is_our_tempdir(path: Path) -> bool:
+    try:
+        return (path.name.startswith("aeroclick-update-")
+                and path.resolve().parent == Path(tempfile.gettempdir()).resolve())
+    except OSError:
+        return False
+
+
+def _wait_pid(pid: int, timeout: float):
+    if sys.platform != "win32":
+        return
+    import ctypes
+    k = ctypes.windll.kernel32
+    handle = k.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if handle:
+        k.WaitForSingleObject(handle, int(timeout * 1000))
+        k.CloseHandle(handle)
+
+
+def finish_update(target: str, pids: str, tempdir: str):
+    """Runs inside the freshly downloaded exe (step 3 above). No UI."""
+    target = Path(target)
+    me = Path(sys.executable).resolve()
+    for pid in filter(None, pids.split(",")):
+        _wait_pid(int(pid), 30)
+    for _ in range(60):
+        try:
+            if target.is_dir():
+                shutil.copytree(me.parent, target, dirs_exist_ok=True)
+            else:
+                shutil.copy2(me, target)
+            break
+        except OSError:
+            time.sleep(0.5)
+    exe = target / me.name if target.is_dir() else target
+    subprocess.Popen([str(exe), "--updated", tempdir], close_fds=True)
+
+
+def cleanup_update(tempdir: str):
+    path = Path(tempdir)
+    if not _is_our_tempdir(path):
+        return
+    for _ in range(30):
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            return
+        time.sleep(1)
+
+
+class Updater(QObject):
+    found = Signal(str)      # newer version available
+    message = Signal(str)    # result of a manual check, or an error
+    progress = Signal(int)   # download percent
+    ready = Signal()         # installer launched: quit now
+    failed = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.latest = None
+        self.busy = False
+
+    @staticmethod
+    def _open(url, timeout=20):
+        req = urllib.request.Request(url, headers={
+            "User-Agent": f"AeroClick/{APP_VERSION}", "Accept": "application/vnd.github+json"})
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    def check(self, manual=False):
+        threading.Thread(target=self._check, args=(manual,), daemon=True).start()
+
+    def _check(self, manual):
+        try:
+            with self._open(os.environ.get("AEROCLICK_RELEASES_URL", RELEASES_API)) as r:
+                data = json.load(r)
+            tag = data.get("tag_name", "")
+            if version_tuple(tag) > version_tuple(APP_VERSION):
+                self.latest = data
+                self.found.emit(tag.lstrip("vV"))
+            elif manual:
+                self.message.emit(f"You're up to date ✓  (v{APP_VERSION})")
+        except Exception:
+            if manual:
+                self.message.emit("Couldn't reach GitHub to check for updates")
+
+    def install(self):
+        if self.busy or not self.latest:
+            return
+        self.busy = True
+        threading.Thread(target=self._install, daemon=True).start()
+
+    def _install(self):
+        try:
+            mode = install_mode()
+            name = "AeroClick-portable.zip" if mode == "onedir" else "AeroClick.exe"
+            asset = next(a for a in self.latest.get("assets", []) if a.get("name") == name)
+            tmp = Path(tempfile.mkdtemp(prefix="aeroclick-update-"))
+            download = tmp / name
+            with self._open(asset["browser_download_url"], timeout=60) as r, open(download, "wb") as f:
+                total = int(r.headers.get("Content-Length") or asset.get("size") or 0)
+                done = 0
+                while chunk := r.read(256 * 1024):
+                    f.write(chunk)
+                    done += len(chunk)
+                    if total:
+                        self.progress.emit(min(99, done * 100 // total))
+            if asset.get("size") and download.stat().st_size != asset["size"]:
+                raise OSError("download was incomplete")
+            if mode == "onedir":
+                with zipfile.ZipFile(download) as z:
+                    z.extractall(tmp / "new")
+                download.unlink()
+                new_exe = tmp / "new" / "AeroClick" / "AeroClick.exe"
+                target = Path(sys.executable).resolve().parent
+                pids = [os.getpid()]
+            else:
+                new_exe = download
+                target = Path(sys.executable).resolve()
+                pids = [os.getpid(), os.getppid()]  # the onefile bootloader holds the exe too
+            if not new_exe.is_file():
+                raise OSError("the downloaded update looks broken")
+            subprocess.Popen([str(new_exe), "--finish-update", str(target),
+                              ",".join(map(str, pids)), str(tmp)], close_fds=True)
+            self.ready.emit()
+        except Exception as exc:
+            self.busy = False
+            self.failed.emit(str(exc))
 
 
 # --------------------------------------------------------------------------
@@ -455,6 +696,14 @@ QPushButton[seg]:checked:disabled {{
     color: #eef7fc; border-color: #8dbfdc;
     background: {GLOSS_BTN.format(a="#cfeefd", b="#a6d9f2", c="#8ecbea", d="#acdcf3")};
 }}
+QPushButton#update {{
+    color: white; padding: 2px 12px; border-radius: 9px; border: 1px solid #3e9a25;
+    background: {GLOSS_BTN.format(a="#c8f7a0", b="#79d84a", c="#52b82c", d="#86e05a")};
+}}
+QPushButton#update:hover {{
+    background: {GLOSS_BTN.format(a="#dcffbf", b="#8ee860", c="#62c93a", d="#9aea70")};
+}}
+QPushButton#update:disabled {{ color: #f4fff0; }}
 QPushButton[tab] {{ padding: 6px 18px; font-size: 10pt; }}
 
 QPushButton#bind {{
@@ -916,6 +1165,12 @@ class AeroClick(QWidget):
         self._save_timer.timeout.connect(lambda: save_cfg(self.cfg))
 
         self._quitting = False
+        self.updater = Updater()
+        self.updater.found.connect(self.on_update_found)
+        self.updater.message.connect(lambda m: self.flash(m, 4))
+        self.updater.progress.connect(lambda pc: self.update_btn.setText(f"Downloading {pc}%"))
+        self.updater.ready.connect(self.quit_app)
+        self.updater.failed.connect(self.on_update_failed)
         self._build()
         self._build_tray()
         self.load_widgets()
@@ -926,6 +1181,12 @@ class AeroClick(QWidget):
         self.status_timer.timeout.connect(self.refresh_status)
         self.status_timer.start()
         self.refresh_state()
+
+        self._update_timer = QTimer(self)
+        self._update_timer.setInterval(6 * 3600 * 1000)
+        self._update_timer.timeout.connect(self.auto_check)
+        self._update_timer.start()
+        QTimer.singleShot(8000, self.auto_check)
 
         self._pick_timer = QTimer(self)
         self._pick_timer.setInterval(1000)
@@ -980,6 +1241,13 @@ class AeroClick(QWidget):
         self.status_text = label("", "hint")
         sl.addWidget(self.status_dot)
         sl.addWidget(self.status_text, 1)
+        self.update_btn = QPushButton()
+        self.update_btn.setObjectName("update")
+        self.update_btn.setFocusPolicy(Qt.NoFocus)
+        self.update_btn.setCursor(Qt.PointingHandCursor)
+        self.update_btn.hide()
+        self.update_btn.clicked.connect(self.start_update)
+        sl.addWidget(self.update_btn)
         outer.addWidget(status)
 
     def _card(self):
@@ -1118,32 +1386,42 @@ class AeroClick(QWidget):
 
     def _page_settings(self):
         page, lay, g = self._card()
+        g.setVerticalSpacing(8)
         a = "app"
-        self.sw_top = ToggleSwitch()
-        self.bind_switch(self.sw_top, a, "on_top")
-        self._row(g, "Always on top", self.sw_top)
-        self.sw_min = ToggleSwitch()
-        self.sw_min.setToolTip("Tuck AeroClick away (to the tray if it's on) when you start from the orb")
-        self.bind_switch(self.sw_min, a, "minimize")
-        self._row(g, "Hide on start", self.sw_min)
-        self.sw_bub = ToggleSwitch()
-        self.bind_switch(self.sw_bub, a, "bubbles")
-        self._row(g, "Floating bubbles", self.sw_bub)
-        self.sw_tray = ToggleSwitch()
-        self.sw_tray.setToolTip("Show AeroClick in the system tray, with quick start/stop controls")
-        self.bind_switch(self.sw_tray, a, "tray")
-        self._row(g, "Tray icon", self.sw_tray)
-        self.sw_ctray = ToggleSwitch()
-        self.sw_ctray.setToolTip("The × button hides AeroClick to the tray instead of quitting.\n"
-                                 "Quit from the tray menu.")
-        self.bind_switch(self.sw_ctray, a, "close_to_tray")
-        self._row(g, "Close to tray", self.sw_ctray)
-        self.sw_side = ToggleSwitch()
-        self.sw_side.setToolTip("When Mouse 4/5 is a hotkey, stop it from also doing its normal\n"
-                                "thing (like Back/Forward in your browser)")
-        self.bind_switch(self.sw_side, a, "block_side")
-        if sys.platform == "win32":  # only Windows lets us swallow the click
-            self._row(g, "Block side-button\nnormal action", self.sw_side)
+        win = sys.platform == "win32"
+
+        def switch(key, text, tip=None, show=True):
+            sw = ToggleSwitch()
+            if tip:
+                sw.setToolTip(tip)
+            self.bind_switch(sw, a, key)
+            if show:
+                self._row(g, text, sw)
+            return sw
+
+        self.sw_top = switch("on_top", "Always on top")
+        self.sw_min = switch("minimize", "Hide on start",
+                             "Tuck AeroClick away (to the tray if it's on) when you start from the orb")
+        self.sw_bub = switch("bubbles", "Floating bubbles")
+        self.sw_tray = switch("tray", "Tray icon",
+                              "Show AeroClick in the system tray, with quick start/stop controls")
+        self.seg_close = Segmented([("tray", "Hide to tray"), ("quit", "Quit")])
+        self.seg_close.setToolTip("What the × button does. With Hide to tray, quit from the tray menu.")
+        self.seg_close.changed.connect(lambda v: self.set(a, "close_to_tray", v == "tray"))
+        self._loaders.append(lambda: self.seg_close.set_value(
+            "tray" if self.cfg[a]["close_to_tray"] else "quit"))
+        self._row(g, "× button", self.seg_close)
+        self.sw_auto = switch("autostart", "Start with Windows",
+                              "Open AeroClick (hidden in the tray) when you log in", show=win)
+        self.sw_side = switch("block_side", "Block Mouse 4/5 action",
+                              "When Mouse 4/5 is a hotkey, stop it from also doing its normal\n"
+                              "thing (like Back/Forward in your browser)", show=win)
+        self.sw_upd = switch("auto_update", "Check for updates",
+                             "Look for a new AeroClick version on GitHub when it starts", show=False)
+        check = QPushButton("Check now")
+        check.setFocusPolicy(Qt.NoFocus)
+        check.clicked.connect(lambda: (self.flash("Checking for updates…"), self.updater.check(manual=True)))
+        self._row(g, "Check for updates", self.sw_upd, check)
 
         self.sp_delay = spin(0, 60_000, 84, " ms")
         self.sp_delay.setToolTip("Wait this long after starting before the first click/press")
@@ -1161,15 +1439,6 @@ class AeroClick(QWidget):
         self.sl_op.valueChanged.connect(lambda v: self.set(a, "opacity", v))
         self._loaders.append(lambda: self.sl_op.setValue(self.cfg[a]["opacity"]))
         self._row(g, "Opacity", self.sl_op, stretch=False)
-
-        lay.addSpacing(6)
-        about = label(
-            "Hotkeys are global and can be keys or Mouse 4 / 5 / middle click. "
-            "<i>Toggle</i> = tap to start/stop, <i>Hold</i> = runs while held. "
-            "The clicker never clicks AeroClick itself, so the orb can always stop it.",
-            "hint")
-        about.setWordWrap(True)
-        lay.addWidget(about)
         lay.addStretch(1)
 
         row = QHBoxLayout()
@@ -1179,7 +1448,8 @@ class AeroClick(QWidget):
         row.addWidget(reset)
         row.addStretch(1)
         cfgl = label(f"v{APP_VERSION}  ·  settings autosave ✓", "hint")
-        cfgl.setToolTip(f"Saved to {CONFIG_PATH}")
+        cfgl.setToolTip(f"Saved to {CONFIG_PATH}\n\nHotkeys can be combos like Ctrl + F6, or Mouse 4/5.\n"
+                        "The clicker never clicks AeroClick itself, so the orb can always stop it.")
         row.addWidget(cfgl)
         lay.addLayout(row)
         return page
@@ -1206,7 +1476,7 @@ class AeroClick(QWidget):
 
     def bind_bind(self, w, section, key):
         def setter(spec):
-            if (section, key) == ("key", "key") and spec.startswith("mouse:"):
+            if (section, key) == ("key", "key") and split_combo(spec)[1].startswith("mouse:"):
                 self.flash("For mouse buttons, pick LMB / RMB / MMB as the target")
                 return
             clash = self.conflict(spec, (section, key))
@@ -1268,7 +1538,10 @@ class AeroClick(QWidget):
         elif not a["bubbles"]:
             self.bubble_timer.stop()
         self.tray.setVisible(a["tray"] and QSystemTrayIcon.isSystemTrayAvailable())
-        self.sw_ctray.setEnabled(a["tray"])
+        self.seg_close.setEnabled(a["tray"])
+        if sys.platform == "win32" and a["autostart"] != getattr(self, "_autostart_applied", None):
+            self._autostart_applied = a["autostart"]
+            set_autostart(a["autostart"])
 
     def reset_defaults(self):
         self.engine.stop_all()
@@ -1298,7 +1571,7 @@ class AeroClick(QWidget):
         self.capture = None
         self.engine.capturing = False
         btn.set_capturing(False)
-        if spec != "key:esc":
+        if spec != "key:esc":  # plain Esc cancels
             setter(spec)
         self.update_derived()
 
@@ -1327,26 +1600,50 @@ class AeroClick(QWidget):
         self._down.discard(spec)
         self.on_edge(spec, False)
 
+    def held_mods(self, exclude=None) -> set:
+        mods = {mod_of(s) for s in self._down}
+        mods.discard(None)
+        mods.discard(exclude)
+        return mods
+
     def on_edge(self, spec, down):
         if self.capture:
+            self.capture_edge(spec, down)
+            return
+        hotkeys = {"panic": self.cfg["app"]["panic"],
+                   "click": self.cfg["click"]["hotkey"], "key": self.cfg["key"]["hotkey"]}
+        if down:
+            full = make_combo(self.held_mods(exclude=mod_of(spec)), spec)
+            hits = [n for n, h in hotkeys.items() if h == full]
+            if not hits:  # a plain hotkey still works while you hold e.g. Shift to sprint
+                hits = [n for n, h in hotkeys.items() if h == spec]
+        else:  # releasing the main key ends a Hold, whichever modifier went first
+            hits = [n for n, h in hotkeys.items() if split_combo(h)[1] == spec]
+        if "panic" in hits:
             if down:
-                self.end_capture(spec)
+                self.engine.stop_all()
+                self.flash("Panic! Everything stopped.")
             return
-        if down and spec == self.cfg["app"]["panic"]:
-            self.engine.stop_all()
-            self.flash("Panic! Everything stopped.")
-            return
-        for which in ("click", "key"):
-            c = self.cfg[which]
-            if spec != c["hotkey"]:
-                continue
-            if c["trigger"] == "toggle":
+        for which in hits:
+            if self.cfg[which]["trigger"] == "toggle":
                 if down:
                     self.toggle(which)
             elif down:
                 self.start(which)
             else:
                 self.stop(which)
+
+    def capture_edge(self, spec, down):
+        """While binding: modifiers build up a combo, the first other key/button finishes it."""
+        btn = self.capture[0]
+        mod = mod_of(spec)
+        if down:
+            if mod:
+                btn.setText(" + ".join(MOD_LABELS[m] for m in MOD_ORDER if m in self.held_mods()) + " + …")
+            else:
+                self.end_capture(make_combo(self.held_mods(), spec))
+        elif mod:  # let go of a modifier without pressing anything else: bind it alone
+            self.end_capture(spec)
 
     # -------------------------------------------------------- start/stop
     def is_on(self, which):
@@ -1592,6 +1889,35 @@ class AeroClick(QWidget):
             fw.clearFocus()
         super().mousePressEvent(e)
 
+    # -------------------------------------------------------- updates
+    def auto_check(self):
+        if self.cfg["app"]["auto_update"] and not self.updater.latest:
+            self.updater.check()
+
+    def on_update_found(self, version):
+        self.update_btn.setText(f"✨ Update to v{version}")
+        self.update_btn.setToolTip("Downloads the new version, swaps it in and restarts AeroClick"
+                                   if install_mode() else "Opens the download page")
+        self.update_btn.show()
+        if self.tray.isVisible() and not self.isVisible():
+            self.tray.showMessage(APP_NAME, f"Version {version} is available! Open AeroClick to update.",
+                                  self._tray_icons[False], 5000)
+
+    def start_update(self):
+        if not install_mode():  # running from source / not Windows: just show the page
+            QDesktopServices.openUrl(QUrl(RELEASES_PAGE))
+            return
+        self.engine.stop_all()
+        self.update_btn.setEnabled(False)
+        self.update_btn.setText("Downloading…")
+        self.updater.install()
+
+    def on_update_failed(self, why):
+        self.update_btn.setEnabled(True)
+        self.update_btn.setText("✨ Update")
+        self.flash(f"Update failed: {why}. Opening the download page…", 5)
+        QDesktopServices.openUrl(QUrl(RELEASES_PAGE))
+
     # -------------------------------------------------------- system tray
     def _build_tray(self):
         self._tray_icons = {False: make_tray_icon(False), True: make_tray_icon(True)}
@@ -1661,6 +1987,13 @@ def main():
         pyi_splash.update_text("Warming up the bubbles…")
     except ImportError:
         pyi_splash = None
+    args = sys.argv[1:]
+    if args[:1] == ["--finish-update"] and len(args) >= 4:
+        if pyi_splash:
+            pyi_splash.close()
+        finish_update(args[1], args[2], args[3])
+        return
+    updated_from = args[args.index("--updated") + 1] if "--updated" in args[:-1] else None
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setQuitOnLastWindowClosed(False)  # hiding to the tray must not quit
@@ -1672,22 +2005,44 @@ def main():
     app.setStyle("Fusion")
     app.setStyleSheet(QSS)
     w = AeroClick()
-    w.show()
+    if "--startup" not in args:
+        w.show()
+    elif not w.tray.isVisible():  # launched at login: stay out of the way (in the tray if possible)
+        w.showMinimized()
     if pyi_splash:
         pyi_splash.close()
+    if updated_from:
+        w.flash(f"Updated to v{APP_VERSION} ✨", 5)
+        threading.Thread(target=cleanup_update, args=(updated_from,), daemon=True).start()
     smoke = os.environ.get("AEROCLICK_SMOKETEST")
-    if smoke:  # used by CI: prove the built exe really starts, then quit
-        def done():
-            e = w.engine
-            if not e.ok:
-                result = f"input backend failed: {PYNPUT_ERROR}"
-            elif not (e.listener.is_alive() and e.mlistener.is_alive()):
-                result = "a global input hook did not start"
-            else:
-                result = "ok"
+    if smoke:  # used by CI to prove the built exe really works on Windows
+        def report(result):
             Path(smoke).write_text(result, "utf-8")
             w.quit_app()
-        QTimer.singleShot(2500, done)
+
+        def health():
+            e = w.engine
+            if not e.ok:
+                return f"input backend failed: {PYNPUT_ERROR}"
+            if not (e.listener.is_alive() and e.mlistener.is_alive()):
+                return "a global input hook did not start"
+            try:
+                import ssl
+                ssl.create_default_context()
+            except Exception as exc:
+                return f"HTTPS (needed for updates) is broken: {exc}"
+            return "ok"
+
+        if os.environ.get("AEROCLICK_UPDATE_TEST"):
+            if updated_from:  # we are the freshly installed copy: the update worked
+                QTimer.singleShot(1500, lambda: report("updated-ok" if health() == "ok" else health()))
+            else:             # find the fake "new version", install it, and let it restart us
+                w.updater.found.connect(lambda v: w.start_update())
+                w.updater.failed.connect(lambda why: report(f"update failed: {why}"))
+                w.updater.message.connect(lambda m: report(f"update check: {m}"))
+                w.updater.check(manual=True)
+        else:
+            QTimer.singleShot(2500, lambda: report(health()))
     sys.exit(app.exec())
 
 

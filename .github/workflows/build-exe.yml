@@ -26,7 +26,13 @@ jobs:
         env:
           AEROCLICK_ONEDIR: "1"
 
-      - name: Smoke test (each build starts, opens its window, hooks load)
+      - name: Zip portable build
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist-portable\AeroClick -DestinationPath dist\AeroClick-portable.zip
+          "Portable zip: {0:N1} MB" -f ((Get-Item dist\AeroClick-portable.zip).Length / 1MB)
+
+      - name: Smoke test (each build starts, opens its window, hooks + HTTPS load)
         shell: pwsh
         run: |
           foreach ($exe in @("dist\AeroClick.exe", "dist-portable\AeroClick\AeroClick.exe")) {
@@ -42,11 +48,38 @@ jobs:
           }
           "Single exe: {0:N1} MB" -f ((Get-Item dist\AeroClick.exe).Length / 1MB)
 
-      - name: Zip portable build
+      - name: Update test (installed copy updates itself to a fake v99 and restarts)
         shell: pwsh
         run: |
-          Compress-Archive -Path dist-portable\AeroClick -DestinationPath dist\AeroClick-portable.zip
-          "Portable zip: {0:N1} MB" -f ((Get-Item dist\AeroClick-portable.zip).Length / 1MB)
+          $t = Join-Path $env:RUNNER_TEMP "update-test"
+          New-Item -ItemType Directory -Force $t | Out-Null
+          $exe = Resolve-Path dist\AeroClick.exe
+          $zip = Resolve-Path dist\AeroClick-portable.zip
+          @{ tag_name = "v99.0.0"; assets = @(
+              @{ name = "AeroClick.exe"; size = (Get-Item $exe).Length; browser_download_url = ([Uri]$exe.Path).AbsoluteUri },
+              @{ name = "AeroClick-portable.zip"; size = (Get-Item $zip).Length; browser_download_url = ([Uri]$zip.Path).AbsoluteUri }
+          ) } | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $t "latest.json") -Encoding utf8
+          $env:AEROCLICK_RELEASES_URL = ([Uri](Join-Path $t "latest.json")).AbsoluteUri
+          $env:AEROCLICK_UPDATE_TEST = "1"
+
+          New-Item -ItemType Directory -Force "$t\onefile", "$t\portable" | Out-Null
+          Copy-Item dist\AeroClick.exe "$t\onefile\AeroClick.exe"
+          Copy-Item -Recurse dist-portable\AeroClick "$t\portable\AeroClick"
+
+          foreach ($installed in @("$t\onefile\AeroClick.exe", "$t\portable\AeroClick\AeroClick.exe")) {
+            $marker = Join-Path $env:RUNNER_TEMP ("update-" + [guid]::NewGuid() + ".txt")
+            $env:AEROCLICK_SMOKETEST = $marker
+            $before = (Get-Item $installed).LastWriteTimeUtc
+            Start-Sleep -Seconds 2   # so the fresh copy gets a visibly newer timestamp
+            Start-Process $installed | Out-Null
+            $deadline = (Get-Date).AddSeconds(180)
+            while (-not (Test-Path $marker) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+            if (-not (Test-Path $marker)) { throw "$installed never came back after updating" }
+            Start-Sleep -Seconds 1
+            $result = (Get-Content $marker -Raw).Trim()
+            if ($result -ne "updated-ok") { throw "$installed update test failed: $result" }
+            "Update test passed: $installed"
+          }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -73,6 +106,7 @@ jobs:
 
             **Hotkeys:** F6 clicker · F7 key hold · F8 panic (stop everything). Rebind to any key or Mouse 4 / Mouse 5 / middle click.
             AeroClick lives in your system tray too: right-click the orb for quick controls.
+            From v1.3.0 on, AeroClick can update itself: look for the green **Update** button.
 
             > Windows may show *"Windows protected your PC"* because the exe isn't code-signed.
             > Click **More info → Run anyway**.

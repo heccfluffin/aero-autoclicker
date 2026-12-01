@@ -2,7 +2,7 @@
 #   python -m PyInstaller --noconfirm aeroclick.spec          -> dist/AeroClick.exe (single file)
 #   set AEROCLICK_ONEDIR=1 first                              -> a portable folder that starts instantly
 # AeroClick only needs QtCore/QtGui/QtWidgets + the Windows platform plugin,
-# so everything else Qt drags along (QML/Quick, PDF, networking/OpenSSL,
+# so everything else Qt drags along (QML/Quick, PDF, Qt networking,
 # software OpenGL, image plugins, translations) is filtered out here.
 
 import os
@@ -12,7 +12,7 @@ ONEDIR = os.environ.get("AEROCLICK_ONEDIR") == "1"
 EXCLUDE_MODULES = [
     "PySide6.QtNetwork", "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtPdf",
     "PySide6.QtSvg", "PySide6.QtOpenGL", "PySide6.QtDBus",
-    "ssl", "_ssl", "_hashlib", "tkinter", "unittest", "pydoc", "doctest",
+    "tkinter", "unittest", "pydoc", "doctest",
 ]
 
 # dropped if any of these appear in the (lower-cased) file path
@@ -20,7 +20,7 @@ DROP = [
     "opengl32sw", "d3dcompiler",
     "qt6quick", "qt6qml", "qt6pdf", "qt6network", "qt6svg", "qt6virtualkeyboard",
     "qt6opengl", "qt6dbus",
-    "libcrypto", "libssl",
+    "libcrypto-3-x64", "libssl-3-x64",  # Qt's own OpenSSL copy (Python's is kept for updates)
     "translations",
     "plugins/imageformats", "plugins\\imageformats",
     "plugins/tls", "plugins\\tls",

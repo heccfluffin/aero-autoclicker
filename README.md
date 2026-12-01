@@ -38,21 +38,24 @@ git tag v1.0.1 && git push origin v1.0.1
 - Left / Middle / Right button, single or double click
 - Run forever or stop after N clicks
 - Click at the cursor, or at a fixed X/Y (**Pick** gives you 3 seconds to hover the spot)
-- Hotkey (default **F6**, or Mouse 4 / Mouse 5 / middle click) in **Toggle** mode (tap to start/stop) or **Hold** mode (clicks only while you hold it)
+- Hotkey (default **F6**): any key, Mouse 4 / Mouse 5 / middle click, or a combo like **Ctrl + Shift + F6** in **Toggle** mode (tap to start/stop) or **Hold** mode (clicks only while you hold it)
 
 **Key Hold tab**
-- Hold a keyboard key **or** a mouse button (LMB/RMB/MMB) down until you stop it: AFK walking, auto-run, mining...
+- Hold a keyboard key (or a combo like **Shift + W**) **or** a mouse button (LMB/RMB/MMB) down until you stop it: AFK walking, sprinting, mining...
 - Or **Spam** it at an interval
 - Its own hotkey (default **F7**), also Toggle or Hold
 
 **Settings**
-- **System tray icon** with start/stop controls (turns green while something's running); the × button can hide AeroClick to the tray
+- **System tray icon** with start/stop controls (turns green while something's running); choose whether × hides to the tray or quits
+- **Start with Windows** (opens quietly in the tray)
+- **Auto-update**: a green Update button appears when a new release is out; one click downloads it, swaps it in and restarts
 - Always on top, hide on start, floating-bubble animation on/off
 - On Windows, side-button hotkeys don't also trigger Back/Forward in your browser
 - Start delay, **panic key** (default **F8**, stops everything and releases held keys), window opacity
 - Reset to defaults. Everything autosaves to `~/.aeroclick.json`
 
-Click any key button (F6, W, ...) and press a new key, or Mouse 4 / Mouse 5 / middle click, to rebind it (Esc cancels).
+Click any key button (F6, W, ...) and press a new key, combo or mouse button to rebind it (Esc cancels).
+Hold modifiers first for a combo; press and release a lone modifier (e.g. Right Shift) to bind just that.
 The clicker never clicks on AeroClick's own window, so you can always stop it with the orb.
 
 ## Platform notes
