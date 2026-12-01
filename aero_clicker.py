@@ -2192,7 +2192,12 @@ class AeroClick(QWidget):
 
 
 def run_benchmark(app, w, out_path):
-    """CI only: click a small target window at several speeds, report sent vs received."""
+    """CI only: click a small target window at several speeds, report sent vs received.
+
+    The timing runs on its own thread: a window flooded with clicks never gets its
+    timer events on Windows (timers only fire when the queue is empty), so a QTimer
+    here would never say "stop".
+    """
     class Target(QWidget):
         count = 0
 
@@ -2201,6 +2206,9 @@ def run_benchmark(app, w, out_path):
 
         def mouseDoubleClickEvent(self, e):  # Qt reports every 2nd fast press as a double-click
             self.count += 1
+
+    class Done(QObject):
+        finished = Signal()
 
     target = Target()
     target.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -2211,40 +2219,37 @@ def run_benchmark(app, w, out_path):
     dpr = target.devicePixelRatioF() if sys.platform == "win32" else 1.0
     center = target.geometry().center()
     x, y = int(center.x() * dpr), int(center.y() * dpr)
+    done = Done()
+    # bound methods of the widgets (not a lambda) so Qt runs them on the main thread
+    done.finished.connect(target.close)
+    done.finished.connect(w.quit_app)
     runs = [("1 ms interval", dict(turbo=False, ms=1)),
             ("turbo 5,000 CPS", dict(turbo=True, turbo_cps=5000)),
             ("turbo 20,000 CPS", dict(turbo=True, turbo_cps=20000))]
-    lines, secs = [], 2.0
+    secs = 2.0
 
-    def step(i=0):
-        if i == len(runs):
-            Path(out_path).write_text("\n".join(lines), "utf-8")
-            target.close()
-            w.quit_app()
-            return
-        name, params = runs[i]
-        w.cfg["click"].update(pos="fixed", x=x, y=y, button="left", type="single", repeat="forever",
-                              h=0, m=0, s=0, jitter=0, **params)
-        target.count = 0
-        w.engine.start_clicker()
-
-        def finish():
+    def work():
+        lines = []
+        time.sleep(1.5)
+        for name, params in runs:
+            w.cfg["click"].update(pos="fixed", x=x, y=y, button="left", type="single",
+                                  repeat="forever", h=0, m=0, s=0, jitter=0, **params)
+            target.count = 0
+            w.engine.start_clicker()
+            time.sleep(secs)
             w.engine.stop_clicker()
+            deadline = time.monotonic() + 10
+            while w.engine.clicker_on and time.monotonic() < deadline:
+                time.sleep(0.01)
+            sent = w.engine.clicks
+            time.sleep(2.5)  # give queued clicks time to drain
+            got = target.count
+            lines.append(f"{name:>17}: sent {sent / secs:>8,.0f}/s   received {got / secs:>8,.0f}/s"
+                         f"   ({got:,} of {sent:,} arrived within 2.5 s of stopping)")
+        Path(out_path).write_text("\n".join(lines), "utf-8")
+        done.finished.emit()
 
-            def stopped():  # count "sent" only once the last batch is really out
-                if w.engine.clicker_on:
-                    QTimer.singleShot(20, stopped)
-                    return
-                sent = w.engine.clicks
-
-                def report():
-                    lines.append(f"{name:>17}: sent {sent / secs:>8,.0f}/s   received {target.count / secs:>8,.0f}/s"
-                                 f"   ({target.count:,} of {sent:,} arrived)")
-                    step(i + 1)
-                QTimer.singleShot(2500, report)  # give queued clicks time to drain
-            stopped()
-        QTimer.singleShot(int(secs * 1000), finish)
-    QTimer.singleShot(1500, step)
+    threading.Thread(target=work, daemon=True).start()
 
 
 def main():
