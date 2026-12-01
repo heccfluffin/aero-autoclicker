@@ -45,6 +45,7 @@ except Exception as exc:  # no display / unsupported platform (e.g. pure Wayland
     PYNPUT_ERROR = str(exc)
 
 APP_NAME = "AeroClick"
+APP_VERSION = "1.2.0"
 CONFIG_PATH = Path.home() / ".aeroclick.json"
 SHADOW = 14  # px of soft drop-shadow around the frameless window
 
@@ -1177,7 +1178,7 @@ class AeroClick(QWidget):
         reset.clicked.connect(self.reset_defaults)
         row.addWidget(reset)
         row.addStretch(1)
-        cfgl = label("settings autosave ✓", "hint")
+        cfgl = label(f"v{APP_VERSION}  ·  settings autosave ✓", "hint")
         cfgl.setToolTip(f"Saved to {CONFIG_PATH}")
         row.addWidget(cfgl)
         lay.addLayout(row)
@@ -1655,6 +1656,11 @@ def main():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AeroClick")
         except Exception:
             pass
+    try:  # the exe's splash screen (only exists in PyInstaller builds)
+        import pyi_splash
+        pyi_splash.update_text("Warming up the bubbles…")
+    except ImportError:
+        pyi_splash = None
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setQuitOnLastWindowClosed(False)  # hiding to the tray must not quit
@@ -1667,6 +1673,8 @@ def main():
     app.setStyleSheet(QSS)
     w = AeroClick()
     w.show()
+    if pyi_splash:
+        pyi_splash.close()
     smoke = os.environ.get("AEROCLICK_SMOKETEST")
     if smoke:  # used by CI: prove the built exe really starts, then quit
         def done():

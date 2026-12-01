@@ -6,7 +6,9 @@ A glossy, bubbly **Frutiger Aero** autoclicker + key holder (sky gradients, glas
 
 ## Download
 
-Grab **AeroClick.exe** from the [latest release](https://github.com/heccfluffin/aero-autoclicker/releases/latest). No install needed.
+From the [latest release](https://github.com/heccfluffin/aero-autoclicker/releases/latest), no install needed:
+- **AeroClick.exe**: a single file. Takes a few seconds to start (a splash screen shows while it unpacks).
+- **AeroClick-portable.zip**: unzip and run `AeroClick\AeroClick.exe`. Starts almost instantly; keep the folder together.
 
 ## Run from source
 
@@ -57,4 +59,5 @@ The clicker never clicks on AeroClick's own window, so you can always stop it wi
 - **Windows**: works out of the box.
 - **macOS**: give your terminal / Python *Accessibility* and *Input Monitoring* permission (System Settings → Privacy & Security).
 - **Linux**: works on X11. Pure Wayland sessions block global input hooks, so use an X11 session (or XWayland apps only).
+- Icon and splash art are drawn by the app's own painting code: `python tools/make_assets.py` regenerates them.
 - Some games with anti-cheat ignore synthetic input or ban autoclickers. Check the rules before using it online!

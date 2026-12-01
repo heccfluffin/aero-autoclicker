@@ -17,38 +17,62 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -r requirements.txt pyinstaller
-      - run: python -m PyInstaller --noconfirm aeroclick.spec
 
-      - name: Smoke test (exe starts, opens its window, hotkeys load)
+      - name: Build single-file exe
+        run: python -m PyInstaller --noconfirm aeroclick.spec
+
+      - name: Build portable folder
+        run: python -m PyInstaller --noconfirm --distpath dist-portable --workpath build-portable aeroclick.spec
+        env:
+          AEROCLICK_ONEDIR: "1"
+
+      - name: Smoke test (each build starts, opens its window, hooks load)
         shell: pwsh
         run: |
-          $marker = Join-Path $env:RUNNER_TEMP "smoke.txt"
-          $env:AEROCLICK_SMOKETEST = $marker
-          $p = Start-Process dist\AeroClick.exe -PassThru
-          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "AeroClick.exe hung (probably an error dialog)" }
-          if (-not (Test-Path $marker)) { throw "AeroClick.exe quit without opening its window (exit code $($p.ExitCode))" }
-          $result = Get-Content $marker -Raw
-          if ($result -ne "ok") { throw "AeroClick.exe started but: $result" }
-          "Smoke test passed. Exe size: {0:N1} MB" -f ((Get-Item dist\AeroClick.exe).Length / 1MB)
+          foreach ($exe in @("dist\AeroClick.exe", "dist-portable\AeroClick\AeroClick.exe")) {
+            $marker = Join-Path $env:RUNNER_TEMP ("smoke-" + [guid]::NewGuid() + ".txt")
+            $env:AEROCLICK_SMOKETEST = $marker
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Process $exe -PassThru
+            if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "$exe hung (probably an error dialog)" }
+            if (-not (Test-Path $marker)) { throw "$exe quit without opening its window (exit code $($p.ExitCode))" }
+            $result = Get-Content $marker -Raw
+            if ($result -ne "ok") { throw "$exe started but: $result" }
+            "Smoke test passed: $exe ({0:N1}s incl. 2.5s test wait)" -f $sw.Elapsed.TotalSeconds
+          }
+          "Single exe: {0:N1} MB" -f ((Get-Item dist\AeroClick.exe).Length / 1MB)
+
+      - name: Zip portable build
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist-portable\AeroClick -DestinationPath dist\AeroClick-portable.zip
+          "Portable zip: {0:N1} MB" -f ((Get-Item dist\AeroClick-portable.zip).Length / 1MB)
 
       - uses: actions/upload-artifact@v4
         with:
           name: AeroClick
-          path: dist/AeroClick.exe
+          path: |
+            dist/AeroClick.exe
+            dist/AeroClick-portable.zip
 
-      # Pushing a tag like v1.0.0 publishes a Release with the exe attached
+      # Publishing a release (or pushing a tag like v1.2.0) attaches both downloads
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           name: AeroClick ${{ github.ref_name }}
-          files: dist/AeroClick.exe
+          files: |
+            dist/AeroClick.exe
+            dist/AeroClick-portable.zip
           body: |
             ## ✨ AeroClick ${{ github.ref_name }}
 
-            Download **AeroClick.exe** below and run it, no install needed.
+            **Two ways to get it:**
+            - **AeroClick.exe**: one file, run it from anywhere. Takes a few seconds to start (a splash screen shows while it unpacks).
+            - **AeroClick-portable.zip**: unzip it and run `AeroClick\AeroClick.exe`. Starts almost instantly; keep the whole folder together.
 
-            **Hotkeys:** F6 clicker · F7 key hold · F8 panic (stop everything). All rebindable.
+            **Hotkeys:** F6 clicker · F7 key hold · F8 panic (stop everything). Rebind to any key or Mouse 4 / Mouse 5 / middle click.
+            AeroClick lives in your system tray too: right-click the orb for quick controls.
 
             > Windows may show *"Windows protected your PC"* because the exe isn't code-signed.
             > Click **More info → Run anyway**.

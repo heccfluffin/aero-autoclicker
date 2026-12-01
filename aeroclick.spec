@@ -1,8 +1,13 @@
-# PyInstaller recipe for a slim single-file AeroClick.exe
-#   python -m PyInstaller --noconfirm aeroclick.spec
+# PyInstaller recipe for AeroClick
+#   python -m PyInstaller --noconfirm aeroclick.spec          -> dist/AeroClick.exe (single file)
+#   set AEROCLICK_ONEDIR=1 first                              -> a portable folder that starts instantly
 # AeroClick only needs QtCore/QtGui/QtWidgets + the Windows platform plugin,
 # so everything else Qt drags along (QML/Quick, PDF, networking/OpenSSL,
 # software OpenGL, image plugins, translations) is filtered out here.
+
+import os
+
+ONEDIR = os.environ.get("AEROCLICK_ONEDIR") == "1"
 
 EXCLUDE_MODULES = [
     "PySide6.QtNetwork", "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtPdf",
@@ -44,13 +49,25 @@ a.binaries = [b for b in a.binaries if keep(b)]
 a.datas = [d for d in a.datas if keep(d)]
 
 pyz = PYZ(a.pure)
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    name="AeroClick",
-    icon="aeroclick.ico",
-    console=False,
-    upx=False,  # UPX makes antivirus false positives much more likely
+
+# shown by the bootloader instantly, while the app unpacks/loads
+splash = Splash(
+    "splash.png",
+    binaries=a.binaries,
+    datas=a.datas,
+    text_pos=(22, 286),
+    text_size=10,
+    text_font="Segoe UI",
+    text_color="white",
+    text_default="Starting AeroClick…",
+    always_on_top=True,
 )
+
+common = dict(name="AeroClick", icon="aeroclick.ico", console=False,
+              upx=False)  # UPX makes antivirus false positives much more likely
+
+if ONEDIR:
+    exe = EXE(pyz, a.scripts, splash, [], exclude_binaries=True, **common)
+    coll = COLLECT(exe, splash.binaries, a.binaries, a.datas, name="AeroClick", upx=False)
+else:
+    exe = EXE(pyz, a.scripts, splash, splash.binaries, a.binaries, a.datas, **common)
