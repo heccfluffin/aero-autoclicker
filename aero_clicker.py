@@ -51,7 +51,7 @@ except Exception as exc:  # no display / unsupported platform (e.g. pure Wayland
     PYNPUT_ERROR = str(exc)
 
 APP_NAME = "AeroClick"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 GITHUB_REPO = "heccfluffin/aero-autoclicker"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1145,6 +1145,7 @@ class AeroClick(QWidget):
         self._flash = ""             # temporary status message
         self._flash_until = 0.0
         self._pick_left = 0
+        self._rate_samples = []      # (time, clicks) over the last second, for the live CPS readout
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(QIcon(make_logo(64)))
@@ -1514,6 +1515,16 @@ class AeroClick(QWidget):
         iv = interval_seconds(c)
         cps = 1 / iv
         self.cps_label.setText(f"≈ {cps:,.1f} CPS" if cps >= 1 else f"≈ 1 click / {iv:,.1f}s")
+        too_fast = cps > 100
+        self.cps_label.setStyleSheet("color: #d9730d;" if too_fast else "")
+        if too_fast:
+            self.cps_label.setText(self.cps_label.text() + "  ⚠")
+        self.cps_label.setToolTip(
+            "Faster than most apps can keep up with!\n"
+            "Browsers and click testers usually top out at a few hundred clicks/sec, and most\n"
+            "games only read input once per frame. Extra clicks pile up in a queue and keep\n"
+            "landing after you stop. 10–20 ms (50–100 CPS) is a good sweet spot."
+            if too_fast else "")
         self.sp_count.setEnabled(c["repeat"] == "count")
         fixed = c["pos"] == "fixed"
         self.sp_x.setEnabled(fixed)
@@ -1694,8 +1705,10 @@ class AeroClick(QWidget):
             txt, col = self._flash, "#f0a92e"
         else:
             parts = []
+            if not e.clicker_on:
+                self._rate_samples.clear()
             if e.clicker_on:
-                parts.append(f"clicking · {e.clicks:,} clicks")
+                parts.append(f"clicking · {e.clicks:,} clicks{self._live_rate(e.clicks)}")
             if e.keyer_on:
                 k = self.cfg["key"]
                 what = spec_label(k["key"]) if k["target"] == "key" else {"left": "LMB", "right": "RMB", "middle": "MMB"}[k["target"]]
@@ -1716,6 +1729,20 @@ class AeroClick(QWidget):
         g = self.geometry()
         dpr = self.devicePixelRatioF() if sys.platform == "win32" else 1.0
         self.engine.own_rect = (g.x() * dpr, g.y() * dpr, g.width() * dpr, g.height() * dpr)
+
+    def _live_rate(self, clicks) -> str:
+        """Clicks actually sent per second, measured over the last second."""
+        now = time.monotonic()
+        samples = self._rate_samples
+        if samples and clicks < samples[-1][1]:  # clicker restarted
+            samples.clear()
+        samples.append((now, clicks))
+        while samples and now - samples[0][0] > 1.0:
+            samples.pop(0)
+        span = now - samples[0][0]
+        if span < 0.5:
+            return ""
+        return f" · {(clicks - samples[0][1]) / span:,.0f}/s"
 
     def _dot(self, col):
         key = ("dot", col)
