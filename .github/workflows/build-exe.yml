@@ -57,6 +57,7 @@ jobs:
           if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "benchmark hung" }
           if (-not (Test-Path $out)) { throw "benchmark produced no results (exit code $($p.ExitCode))" }
           Get-Content $out
+          if (Select-String -Path $out -Pattern "FAIL" -Quiet) { throw "benchmark found a problem (see above)" }
 
       - name: Update test (installed copy updates itself to a fake v99 and restarts)
         shell: pwsh

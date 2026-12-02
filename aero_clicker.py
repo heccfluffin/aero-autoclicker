@@ -52,7 +52,7 @@ except Exception as exc:  # no display / unsupported platform (e.g. pure Wayland
     PYNPUT_ERROR = str(exc)
 
 APP_NAME = "AeroClick"
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 GITHUB_REPO = "heccfluffin/aero-autoclicker"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -247,6 +247,26 @@ if sys.platform == "win32":
     except Exception:
         _send_input = None
 
+_window_root_at_cursor = None
+if sys.platform == "win32":
+    try:
+        _u32 = ctypes.windll.user32
+        _u32.WindowFromPoint.argtypes = (wintypes.POINT,)
+        _u32.WindowFromPoint.restype = wintypes.HWND
+        _u32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        _u32.GetAncestor.restype = wintypes.HWND
+        _u32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
+
+        def _window_root_at_cursor() -> int:
+            """The top-level window Windows would deliver a click to right now."""
+            pt = wintypes.POINT()
+            if not _u32.GetCursorPos(ctypes.byref(pt)):
+                return 0
+            hwnd = _u32.WindowFromPoint(pt)
+            return (_u32.GetAncestor(hwnd, 2) or 0) if hwnd else 0  # GA_ROOT
+    except Exception:
+        _window_root_at_cursor = None
+
 _CLICK_FLAGS = {"left": (0x02, 0x04), "right": (0x08, 0x10), "middle": (0x20, 0x40)}
 _batches: dict = {}
 
@@ -281,7 +301,8 @@ class Engine(QObject):
         self.presses = 0
         self.clicker_on = False
         self.keyer_on = False
-        self.own_rect = (0, 0, 0, 0)   # our window, in pynput coordinates
+        self.own_rect = (0, 0, 0, 0)   # our window, in pynput coordinates (0s while hidden)
+        self.own_hwnd = 0              # our main window's handle (Windows)
         self._click_stop = threading.Event()
         self._key_stop = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -377,6 +398,10 @@ class Engine(QObject):
         self._click_stop.set()
 
     def _over_own_window(self) -> bool:
+        if _window_root_at_cursor is not None and self.own_hwnd:
+            # ask Windows what's really there: a minimized, hidden or covered
+            # AeroClick must never swallow clicks meant for another app
+            return _window_root_at_cursor() == self.own_hwnd
         x, y, w, h = self.own_rect
         px, py = self.ms.position
         return x <= px < x + w and y <= py < y + h
@@ -1327,8 +1352,10 @@ class AeroClick(QWidget):
         self._quitting = False
         self.updater = Updater()
         self.updater.found.connect(self.on_update_found)
-        self.updater.message.connect(lambda m: self.flash(m, 4))
-        self.updater.progress.connect(lambda pc: self.update_btn.setText(f"Downloading {pc}%"))
+        # The updater emits from a background thread: connect bound methods (not lambdas)
+        # so Qt runs them on the main thread, the only thread allowed to touch widgets.
+        self.updater.message.connect(self.on_update_message)
+        self.updater.progress.connect(self.on_update_progress)
         self.updater.ready.connect(self.quit_app)
         self.updater.failed.connect(self.on_update_failed)
         self._build()
@@ -1904,9 +1931,14 @@ class AeroClick(QWidget):
             self._tray_tip = tip
             self.tray.setToolTip(tip)
         # keep the engine's idea of "our own window" up to date (in pynput coords)
-        g = self.geometry()
-        dpr = self.devicePixelRatioF() if sys.platform == "win32" else 1.0
-        self.engine.own_rect = (g.x() * dpr, g.y() * dpr, g.width() * dpr, g.height() * dpr)
+        if not self.isVisible() or self.isMinimized():
+            self.engine.own_rect = (0, 0, 0, 0)  # not on screen: nothing to protect
+        else:
+            g = self.geometry()
+            dpr = self.devicePixelRatioF() if sys.platform == "win32" else 1.0
+            self.engine.own_rect = (g.x() * dpr, g.y() * dpr, g.width() * dpr, g.height() * dpr)
+        if sys.platform == "win32" and not self.engine.own_hwnd:
+            self.engine.own_hwnd = int(self.winId())
 
     def _live_rate(self, clicks) -> str:
         """Clicks actually sent per second, measured over the last second."""
@@ -2099,6 +2131,12 @@ class AeroClick(QWidget):
         if self.cfg["app"]["auto_update"] and not self.updater.latest:
             self.updater.check()
 
+    def on_update_message(self, msg):
+        self.flash(msg, 4)
+
+    def on_update_progress(self, percent):
+        self.update_btn.setText(f"Downloading {percent}%")
+
     def on_update_found(self, version):
         self.update_btn.setText(f"✨ Update to v{version}")
         self.update_btn.setToolTip("Downloads the new version, swaps it in and restarts AeroClick"
@@ -2173,10 +2211,15 @@ class AeroClick(QWidget):
                                       "Right-click the icon to quit.", self._tray_icons[False], 4000)
             return
         save_cfg(self.cfg)
-        self.engine.shutdown()
+        self.engine.shutdown()  # releases anything we're holding down
         self.tray.hide()
+        # Everything that matters is done (settings saved, held keys released, tray icon
+        # gone), so exit right here. Qt's own quit() can deadlock against the input hooks
+        # after a click flood on X11, and the updater is waiting for this process to end.
         e.accept()
-        QApplication.quit()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 def run_benchmark(app, w, out_path):
@@ -2197,6 +2240,13 @@ def run_benchmark(app, w, out_path):
 
     class Done(QObject):
         finished = Signal()
+        minimize = Signal()
+
+    class Helper(QObject):  # lives on the main thread, so window changes happen there
+        def minimize_over_target(self):
+            w.showNormal()
+            w.setGeometry(target.geometry().adjusted(-60, -60, 300, 400))  # cover the target...
+            w.showMinimized()                                            # ...then minimize
 
     target = Target()
     target.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -2208,18 +2258,24 @@ def run_benchmark(app, w, out_path):
     center = target.geometry().center()
     x, y = int(center.x() * dpr), int(center.y() * dpr)
     done = Done()
+    helper = Helper()
+    done.minimize.connect(helper.minimize_over_target)
     # bound methods of the widgets (not a lambda) so Qt runs them on the main thread
     done.finished.connect(target.close)
     done.finished.connect(w.quit_app)
     runs = [("1 ms interval", dict(turbo=False, ms=1)),
             ("turbo 5,000 CPS", dict(turbo=True, turbo_cps=5000)),
-            ("turbo 20,000 CPS", dict(turbo=True, turbo_cps=20000))]
+            ("turbo 20,000 CPS", dict(turbo=True, turbo_cps=20000)),
+            ("minimized on top", dict(turbo=False, ms=1))]  # AeroClick minimized right over the target
     secs = 2.0
 
     def work():
         lines = []
         time.sleep(1.5)
         for name, params in runs:
+            if name == "minimized on top":
+                done.minimize.emit()
+                time.sleep(1.0)
             w.cfg["click"].update(pos="fixed", x=x, y=y, button="left", type="single",
                                   repeat="forever", h=0, m=0, s=0, jitter=0, **params)
             target.count = 0
@@ -2233,7 +2289,8 @@ def run_benchmark(app, w, out_path):
             time.sleep(2.5)  # give queued clicks time to drain
             got = target.count
             lines.append(f"{name:>17}: sent {sent / secs:>8,.0f}/s   received {got / secs:>8,.0f}/s"
-                         f"   ({got:,} of {sent:,} arrived within 2.5 s of stopping)")
+                         f"   ({got:,} of {sent:,} arrived within 2.5 s of stopping)"
+                         + ("   FAIL: no clicks while minimized" if name == "minimized on top" and not got else ""))
         Path(out_path).write_text("\n".join(lines), "utf-8")
         done.finished.emit()
 
@@ -2246,6 +2303,20 @@ def main():
             import ctypes
             ctypes.windll.winmm.timeBeginPeriod(1)
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AeroClick")
+        except Exception:
+            pass
+        try:  # Windows 11 slows timers of minimized/hidden apps: opt out, we're an autoclicker
+            import ctypes
+            from ctypes import wintypes
+
+            class _PowerThrottling(ctypes.Structure):
+                _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG),
+                            ("StateMask", wintypes.ULONG)]
+            # control EXECUTION_SPEED (0x1) + IGNORE_TIMER_RESOLUTION (0x4), state 0 = "don't throttle"
+            state = _PowerThrottling(1, 0x1 | 0x4, 0)
+            k32 = ctypes.windll.kernel32
+            k32.SetProcessInformation(k32.GetCurrentProcess(), 4,  # ProcessPowerThrottling
+                                      ctypes.byref(state), ctypes.sizeof(state))
         except Exception:
             pass
     try:  # the exe's splash screen (only exists in PyInstaller builds)
@@ -2305,13 +2376,28 @@ def main():
             if updated_from:  # we are the freshly installed copy: the update worked
                 QTimer.singleShot(1500, lambda: report("updated-ok" if health() == "ok" else health()))
             else:             # find the fake "new version", install it, and let it restart us
-                w.updater.found.connect(lambda v: w.start_update())
-                w.updater.failed.connect(lambda why: report(f"update failed: {why}"))
-                w.updater.message.connect(lambda m: report(f"update check: {m}"))
+                class UpdateTest(QObject):  # bound methods: run on the main thread
+                    def found(self, v):
+                        w.start_update()
+
+                    def failed(self, why):
+                        report(f"update failed: {why}")
+
+                    def message(self, m):
+                        report(f"update check: {m}")
+                w._update_test = t = UpdateTest()
+                w.updater.found.connect(t.found)
+                w.updater.failed.connect(t.failed)
+                w.updater.message.connect(t.message)
                 w.updater.check(manual=True)
         else:
             QTimer.singleShot(2500, lambda: report(health()))
-    sys.exit(app.exec())
+    code = app.exec()
+    # By now settings are saved and held keys released (closeEvent). Skip Python's teardown
+    # of Qt + the input hooks: it can hang on X11, and the updater waits for us to exit.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
 
 
 if __name__ == "__main__":
