@@ -2210,14 +2210,18 @@ class AeroClick(QWidget):
                 self.tray.showMessage(APP_NAME, "Still here in the tray, and your hotkeys still work! "
                                       "Right-click the icon to quit.", self._tray_icons[False], 4000)
             return
-        save_cfg(self.cfg)
-        self.engine.shutdown()  # releases anything we're holding down
-        self.tray.hide()
-        # Everything that matters is done (settings saved, held keys released, tray icon
-        # gone), so exit right here. Qt's own quit() can deadlock against the input hooks
-        # after a click flood on X11, and the updater is waiting for this process to end.
-        e.accept()
-        hard_exit(0)
+        # Quitting must ALWAYS end the process, even if a cleanup step fails: PySide
+        # swallows exceptions in event handlers, which would leave us silently running.
+        try:
+            save_cfg(self.cfg)
+            self.engine.shutdown()  # releases anything we're holding down
+            self.tray.hide()
+            e.accept()
+        finally:
+            # Everything that matters is done (settings saved, held keys released, tray
+            # icon gone), so exit right here. Qt's own quit() can deadlock against the
+            # input hooks after a click flood on X11, and the updater waits for our exit.
+            hard_exit(0)
 
 
 def hard_exit(code: int = 0):
@@ -2228,8 +2232,12 @@ def hard_exit(code: int = 0):
     lock. TerminateProcess skips all of that. Only call this once settings are saved
     and held keys are released.
     """
-    sys.stdout.flush()
-    sys.stderr.flush()
+    for stream in (sys.stdout, sys.stderr):
+        try:  # windowed exes (no console) have sys.stdout = sys.stderr = None
+            if stream:
+                stream.flush()
+        except Exception:
+            pass
     if sys.platform == "win32":
         try:
             import ctypes
