@@ -40,7 +40,14 @@ jobs:
             $env:AEROCLICK_SMOKETEST = $marker
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $p = Start-Process $exe -PassThru
-            if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "$exe hung (probably an error dialog)" }
+            if (-not $p.WaitForExit(120000)) {
+              # say WHERE it got stuck before giving up
+              if (Test-Path $marker) { "It started fine and reported: $(Get-Content $marker -Raw), but then never exited" }
+              else { "It never reported back (stuck while starting, or an error dialog)" }
+              Get-Process AeroClick -ErrorAction SilentlyContinue | Format-Table Id, Responding, Threads, CPU, StartTime -AutoSize | Out-String
+              Get-Process AeroClick -ErrorAction SilentlyContinue | Stop-Process -Force
+              throw "$exe hung"
+            }
             if (-not (Test-Path $marker)) { throw "$exe quit without opening its window (exit code $($p.ExitCode))" }
             $result = Get-Content $marker -Raw
             if ($result -ne "ok") { throw "$exe started but: $result" }

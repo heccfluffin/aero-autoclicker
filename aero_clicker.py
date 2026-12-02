@@ -2217,9 +2217,27 @@ class AeroClick(QWidget):
         # gone), so exit right here. Qt's own quit() can deadlock against the input hooks
         # after a click flood on X11, and the updater is waiting for this process to end.
         e.accept()
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(0)
+        hard_exit(0)
+
+
+def hard_exit(code: int = 0):
+    """End the process right now, without any library teardown.
+
+    On Windows even os._exit() runs every DLL's shutdown code after killing the other
+    threads, which can deadlock if one of them (e.g. an input hook unhooking) held a
+    lock. TerminateProcess skips all of that. Only call this once settings are saved
+    and held keys are released.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            k32.TerminateProcess(k32.GetCurrentProcess(), code)
+        except Exception:
+            pass
+    os._exit(code)
 
 
 def run_benchmark(app, w, out_path):
@@ -2395,9 +2413,7 @@ def main():
     code = app.exec()
     # By now settings are saved and held keys released (closeEvent). Skip Python's teardown
     # of Qt + the input hooks: it can hang on X11, and the updater waits for us to exit.
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(code)
+    hard_exit(code)
 
 
 if __name__ == "__main__":
