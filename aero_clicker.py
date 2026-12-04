@@ -52,7 +52,7 @@ except Exception as exc:  # no display / unsupported platform (e.g. pure Wayland
     PYNPUT_ERROR = str(exc)
 
 APP_NAME = "AeroClick"
-APP_VERSION = "1.3.3"
+APP_VERSION = "1.4.0"
 GITHUB_REPO = "heccfluffin/aero-autoclicker"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -70,7 +70,7 @@ DEFAULTS = {
     },
     "key": {
         "target": "key", "key": "char:w",
-        "mode": "hold", "spam_ms": 50,
+        "mode": "hold", "spam_ms": 50, "repeat": True,
         "trigger": "toggle", "hotkey": "key:f7",
     },
     "app": {
@@ -266,6 +266,125 @@ if sys.platform == "win32":
             return (_u32.GetAncestor(hwnd, 2) or 0) if hwnd else 0  # GA_ROOT
     except Exception:
         _window_root_at_cursor = None
+
+# Keys go out as hardware scan codes, like a real keyboard: plenty of games
+# (DirectInput / raw input) ignore the virtual-key events pynput sends.
+_send_key_input = None
+if sys.platform == "win32":
+    try:
+        class _KEYBDINPUT(ctypes.Structure):
+            _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                        ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+        class _INPUT_UNION(ctypes.Union):
+            _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
+
+        class _KINPUT(ctypes.Structure):
+            _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
+
+        _ku32 = ctypes.WinDLL("user32")  # private handle: never touch pynput's function settings
+        _ku32.VkKeyScanW.argtypes = (wintypes.WCHAR,)
+        _ku32.VkKeyScanW.restype = ctypes.c_short
+        _ku32.MapVirtualKeyW.argtypes = (wintypes.UINT, wintypes.UINT)
+        _ku32.MapVirtualKeyW.restype = wintypes.UINT
+        _ku32.SendInput.argtypes = (wintypes.UINT, ctypes.c_void_p, ctypes.c_int)
+        _ku32.SendInput.restype = wintypes.UINT
+        if ctypes.sizeof(_KINPUT) == ctypes.sizeof(_INPUT):
+            _send_key_input = _ku32.SendInput
+    except Exception:
+        _send_key_input = None
+
+
+def key_vk(spec: str) -> int | None:
+    """Windows virtual-key code for a base key spec (None: let pynput handle it)."""
+    kind, _, val = spec.partition(":")
+    try:
+        if kind == "vk":
+            return int(val)
+        if kind == "key":
+            return getattr(keyboard.Key[val].value, "vk", None)
+        if kind == "char" and len(val) == 1:
+            r = _ku32.VkKeyScanW(val)
+            if r == -1 or (r & 0xFF00):  # unknown, or needs Shift/AltGr to type
+                return None
+            return r & 0xFF
+    except Exception:
+        return None
+    return None
+
+
+def send_key_win(vk: int, down: bool) -> bool:
+    scan = _ku32.MapVirtualKeyW(vk, 4)  # MAPVK_VK_TO_VSC_EX: 0xE0xx for extended keys
+    if not scan:
+        return False
+    flags = 0x0008 | (0 if down else 0x0002)  # SCANCODE, KEYUP
+    if (scan >> 8) in (0xE0, 0xE1):
+        flags |= 0x0001  # EXTENDEDKEY (arrows, right Ctrl, ...)
+    arr = (_KINPUT * 1)()
+    arr[0].type = 1  # INPUT_KEYBOARD
+    arr[0].u.ki = _KEYBDINPUT(vk, scan & 0xFF, flags, 0, 0)
+    return _send_key_input(1, arr, ctypes.sizeof(_KINPUT)) == 1
+
+
+def keyboard_repeat_timing() -> tuple[float, float]:
+    """(delay, interval) of the user's own key repeat, from Windows' keyboard settings."""
+    delay, rate = 0.5, 1 / 30
+    if sys.platform == "win32":
+        try:
+            spi = ctypes.WinDLL("user32").SystemParametersInfoW
+            v = wintypes.UINT()
+            if spi(0x0016, 0, ctypes.byref(v), 0):   # SPI_GETKEYBOARDDELAY: 0..3
+                delay = 0.25 * (v.value + 1)
+            if spi(0x000A, 0, ctypes.byref(v), 0):   # SPI_GETKEYBOARDSPEED: 0..31
+                rate = 1 / (2.5 + v.value * 27.5 / 31)
+        except Exception:
+            pass
+    return delay, rate
+
+
+def foreground_runs_as_admin() -> bool:
+    """True if the active window belongs to an elevated app while we aren't elevated:
+    Windows then silently drops everything we send it (UIPI)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            return False
+        u32, k32, adv = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32"), ctypes.WinDLL("advapi32")
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        u32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        adv.OpenProcessToken.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
+        adv.GetTokenInformation.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                            wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
+        hwnd = u32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        pid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value in (0, os.getpid()):
+            return False
+        proc = k32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not proc:
+            return False  # protected/system process: can't tell
+        try:
+            token = wintypes.HANDLE()
+            if not adv.OpenProcessToken(proc, 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+                return True  # not even allowed to look: it runs above us
+            try:
+                elevated, size = wintypes.DWORD(), wintypes.DWORD()
+                if adv.GetTokenInformation(token, 20, ctypes.byref(elevated), 4, ctypes.byref(size)):
+                    return bool(elevated.value)  # TokenElevation
+                return False
+            finally:
+                k32.CloseHandle(token)
+        finally:
+            k32.CloseHandle(proc)
+    except Exception:
+        return False
+
 
 _CLICK_FLAGS = {"left": (0x02, 0x04), "right": (0x08, 0x10), "middle": (0x20, 0x40)}
 _batches: dict = {}
@@ -509,17 +628,34 @@ class Engine(QObject):
                 return
             if k["target"] == "key":
                 mods, base = split_combo(k["key"])
-                keys = [MOD_KEYS[m]() for m in mods] + [spec_to_key(base)]
                 # our own presses must never look like the user's hotkeys
                 injected = {base} | {"key:" + n for n, g in MOD_GROUPS.items() if g in mods}
+                mod_specs = {"ctrl": "key:ctrl", "alt": "key:alt", "shift": "key:shift", "win": "key:cmd"}
+                vks = [key_vk(mod_specs[m]) for m in mods] + [key_vk(base)]
+                if _send_key_input is not None and all(vks):
+                    def press():  # real scan codes, like a physical keyboard
+                        for vk in vks:
+                            send_key_win(vk, True)
 
-                def press():
-                    for key in keys:
-                        self.kb.press(key)
+                    def release():
+                        for vk in reversed(vks):
+                            send_key_win(vk, False)
 
-                def release():
-                    for key in reversed(keys):
-                        self.kb.release(key)
+                    def repeat():  # a held key re-sends just its key-down, like hardware does
+                        send_key_win(vks[-1], True)
+                else:
+                    keys = [MOD_KEYS[m]() for m in mods] + [spec_to_key(base)]
+
+                    def press():
+                        for key in keys:
+                            self.kb.press(key)
+
+                    def release():
+                        for key in reversed(keys):
+                            self.kb.release(key)
+
+                    def repeat():
+                        self.kb.press(keys[-1])
             else:
                 btn = mouse.Button[k["target"]]
                 if k["target"] == "middle":
@@ -531,6 +667,14 @@ class Engine(QObject):
                 press()
                 held = True
                 self.presses = 1
+                # Software-held keys don't auto-repeat (the keyboard driver does that for real
+                # keys), so text boxes would see a single press. Repeat like a real keyboard.
+                # (On Linux the X server already auto-repeats held keys.)
+                if k["target"] == "key" and k["repeat"] and sys.platform == "win32":
+                    delay, interval = keyboard_repeat_timing()
+                    if not stop.wait(delay):
+                        while not stop.wait(interval):
+                            repeat()
                 stop.wait()
             else:
                 while not stop.is_set():
@@ -1567,6 +1711,14 @@ class AeroClick(QWidget):
         self.sp_spam = spin(10, 600_000, 80, " ms")
         self.bind_spin(self.sp_spam, k, "spam_ms")
         self._row(g, "Spam every", self.sp_spam)
+        self.sw_repeat = ToggleSwitch()
+        self.sw_repeat.setToolTip(
+            "Repeat the held key like a real keyboard does (using your Windows key-repeat\n"
+            "settings), so text boxes type wwwwww instead of a single w.\n"
+            "Games that just check \"is the key down?\" work either way.")
+        self.bind_switch(self.sw_repeat, k, "repeat")
+        if sys.platform == "win32":  # elsewhere the system already repeats held keys
+            self._row(g, "Key repeat", self.sw_repeat)
 
         self.seg_ktrig = Segmented([("toggle", "Toggle"), ("hold", "Hold")])
         self.seg_ktrig.setToolTip("Toggle: tap hotkey to start/stop\nHold: active only while hotkey is held")
@@ -1736,6 +1888,7 @@ class AeroClick(QWidget):
         self.sp_y.setEnabled(fixed)
         self.bind_target.setEnabled(k["target"] == "key")
         self.sp_spam.setEnabled(k["mode"] == "spam")
+        self.sw_repeat.setEnabled(k["mode"] == "hold" and k["target"] == "key")
         for hint, sec in ((self.hint_click, c), (self.hint_key, k)):
             hk = spec_label(sec["hotkey"])
             hint.setText(f"tap  {hk}  to start / stop" if sec["trigger"] == "toggle"
@@ -1918,7 +2071,14 @@ class AeroClick(QWidget):
                 k = self.cfg["key"]
                 what = spec_label(k["key"]) if k["target"] == "key" else {"left": "LMB", "right": "RMB", "middle": "MMB"}[k["target"]]
                 parts.append(f"holding {what}" if k["mode"] == "hold" else f"spamming {what} · {e.presses:,}")
-            if parts:
+            self.status_text.setToolTip("")
+            if parts and self._target_is_admin():
+                txt, col = "⚠ That window runs as admin: run AeroClick as admin too", "#e0552f"
+                self.status_text.setToolTip(
+                    "The window you're sending input to runs as administrator, and Windows\n"
+                    "silently blocks input from normal apps to admin apps. Right-click\n"
+                    "AeroClick → Run as administrator to fix it.")
+            elif parts:
                 txt, col = "  ·  ".join(parts), "#4fd12a"
             else:
                 txt, col = f"Ready  ·  panic key {spec_label(self.cfg['app']['panic'])}", "#3aaee8"
@@ -1939,6 +2099,14 @@ class AeroClick(QWidget):
             self.engine.own_rect = (g.x() * dpr, g.y() * dpr, g.width() * dpr, g.height() * dpr)
         if sys.platform == "win32" and not self.engine.own_hwnd:
             self.engine.own_hwnd = int(self.winId())
+
+    def _target_is_admin(self) -> bool:
+        """foreground_runs_as_admin(), checked at most once a second."""
+        now = time.monotonic()
+        if now - getattr(self, "_admin_checked", 0) > 1.0:
+            self._admin_checked = now
+            self._admin_cached = foreground_runs_as_admin()
+        return self._admin_cached
 
     def _live_rate(self, clicks) -> str:
         """Clicks actually sent per second, measured over the last second."""
@@ -2267,8 +2435,22 @@ def run_benchmark(app, w, out_path):
     class Done(QObject):
         finished = Signal()
         minimize = Signal()
+        focus_text = Signal()
+        measure_text = Signal()
 
     class Helper(QObject):  # lives on the main thread, so window changes happen there
+        chars = -1
+
+        def focus_textbox(self):
+            box.clear()
+            box.window().show()
+            box.window().raise_()
+            box.window().activateWindow()
+            box.setFocus()
+
+        def measure(self):
+            self.chars = len(box.text())
+
         def minimize_over_target(self):
             w.showNormal()
             w.setGeometry(target.geometry().adjusted(-60, -60, 300, 400))  # cover the target...
@@ -2283,9 +2465,15 @@ def run_benchmark(app, w, out_path):
     dpr = target.devicePixelRatioF() if sys.platform == "win32" else 1.0
     center = target.geometry().center()
     x, y = int(center.x() * dpr), int(center.y() * dpr)
+    from PySide6.QtWidgets import QLineEdit
+    box = QLineEdit()
+    box.setWindowTitle("AeroClick key test")
+    box.setGeometry(40, 300, 360, 40)
     done = Done()
     helper = Helper()
     done.minimize.connect(helper.minimize_over_target)
+    done.focus_text.connect(helper.focus_textbox)
+    done.measure_text.connect(helper.measure)
     # bound methods of the widgets (not a lambda) so Qt runs them on the main thread
     done.finished.connect(target.close)
     done.finished.connect(w.quit_app)
@@ -2300,6 +2488,27 @@ def run_benchmark(app, w, out_path):
         time.sleep(1.5)
         for name, params in runs:
             if name == "minimized on top":
+                # first: hold W in a focused text box, with and without key repeat
+                for repeat_on in (True, False):
+                    done.focus_text.emit()
+                    time.sleep(0.8)
+                    w.cfg["key"].update(target="key", key="char:w", mode="hold", repeat=repeat_on)
+                    w.engine.start_keyer()
+                    time.sleep(1.5)
+                    w.engine.stop_keyer()
+                    while w.engine.keyer_on:
+                        time.sleep(0.01)
+                    time.sleep(0.4)
+                    helper.chars = -1
+                    done.measure_text.emit()
+                    while helper.chars < 0:
+                        time.sleep(0.01)
+                    n = helper.chars
+                    bad = n == 0 or (sys.platform == "win32" and repeat_on and n < 3)
+                    label = "hold W, repeat " + ("on" if repeat_on else "off")
+                    lines.append(f"{label:>17}: typed {n} character{'s' if n != 1 else ''} in 1.5 s"
+                                 + ("   FAIL: key hold didn't type" if bad else ""))
+
                 done.minimize.emit()
                 time.sleep(1.0)
             w.cfg["click"].update(pos="fixed", x=x, y=y, button="left", type="single",
