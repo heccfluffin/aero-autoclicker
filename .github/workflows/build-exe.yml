@@ -55,6 +55,21 @@ jobs:
           }
           "Single exe: {0:N1} MB" -f ((Get-Item dist\AeroClick.exe).Length / 1MB)
 
+      - name: Single-instance test (a second launch steps aside)
+        shell: pwsh
+        run: |
+          $req = Join-Path $env:TEMP "aeroclick-show-request"
+          Remove-Item $req -ErrorAction SilentlyContinue
+          $first = Start-Process dist-portable\AeroClick\AeroClick.exe -PassThru
+          Start-Sleep -Seconds 6
+          $second = Start-Process dist-portable\AeroClick\AeroClick.exe -PassThru
+          if (-not $second.WaitForExit(30000)) { Stop-Process $first, $second -Force; throw "the second copy kept running" }
+          Start-Sleep -Seconds 2
+          if ($first.HasExited) { throw "the first copy died when a second one was launched" }
+          if (Test-Path $req) { Stop-Process $first -Force; throw "the first copy never answered the 'come forward' request" }
+          Stop-Process $first -Force
+          "Single-instance test passed"
+
       - name: Speed benchmark (clicks sent vs received by a test window)
         shell: pwsh
         run: |

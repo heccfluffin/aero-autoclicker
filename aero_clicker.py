@@ -52,7 +52,7 @@ except Exception as exc:  # no display / unsupported platform (e.g. pure Wayland
     PYNPUT_ERROR = str(exc)
 
 APP_NAME = "AeroClick"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 GITHUB_REPO = "heccfluffin/aero-autoclicker"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -794,6 +794,15 @@ def _wait_pid(pid: int, timeout: float):
         k.CloseHandle(handle)
 
 
+def clean_child_env() -> dict:
+    """Environment for launching another AeroClick: drop PyInstaller's internal variables
+    and tell its bootloader to start fresh, or the new copy can mistake itself for part
+    of this one (wrong files, missing splash screen, ...)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("_PYI_", "_MEI"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def finish_update(target: str, pids: str, tempdir: str):
     """Runs inside the freshly downloaded exe (step 3 above). No UI."""
     target = Path(target)
@@ -810,7 +819,7 @@ def finish_update(target: str, pids: str, tempdir: str):
         except OSError:
             time.sleep(0.5)
     exe = target / me.name if target.is_dir() else target
-    subprocess.Popen([str(exe), "--updated", tempdir], close_fds=True)
+    subprocess.Popen([str(exe), "--updated", tempdir], close_fds=True, env=clean_child_env())
 
 
 def cleanup_update(tempdir: str):
@@ -959,7 +968,7 @@ class Updater(QObject):
             if not new_exe.is_file():
                 raise OSError("the downloaded update looks broken")
             subprocess.Popen([str(new_exe), "--finish-update", str(target),
-                              ",".join(map(str, pids)), str(tmp)], close_fds=True)
+                              ",".join(map(str, pids)), str(tmp)], close_fds=True, env=clean_child_env())
             self.ready.emit()
         except Exception as exc:
             self.busy = False
@@ -2056,6 +2065,12 @@ class AeroClick(QWidget):
         self.refresh_status()
 
     def refresh_status(self):
+        if SHOW_REQUEST.exists():  # another launch asked us to come forward
+            try:
+                SHOW_REQUEST.unlink()
+            except OSError:
+                pass
+            self.show_window()
         e = self.engine
         if not e.ok:
             txt, col = "Input backend unavailable: " + (PYNPUT_ERROR or "?")[:80], "#e0552f"
@@ -2311,8 +2326,9 @@ class AeroClick(QWidget):
                                    if install_mode() else "Opens the download page")
         self.update_btn.show()
         if self.tray.isVisible() and not self.isVisible():
-            self.tray.showMessage(APP_NAME, f"Version {version} is available! Open AeroClick to update.",
-                                  self._tray_icons[False], 5000)
+            self._tray_message = "update"
+            self.tray.showMessage(APP_NAME, f"Version {version} is available! Click here to update.",
+                                  self._tray_icons[False], 8000)
 
     def start_update(self):
         if not install_mode():  # running from source / not Windows: just show the page
@@ -2347,6 +2363,16 @@ class AeroClick(QWidget):
             lambda: self.act_show.setText("Hide AeroClick" if self.isVisible() else "Show AeroClick"))
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._tray_clicked)
+        self.tray.messageClicked.connect(self._tray_message_clicked)
+        self._tray_message = None
+
+    def _tray_message_clicked(self):
+        kind, self._tray_message = self._tray_message, None
+        if kind == "update" and self.updater.latest and not self.updater.busy:
+            self.show_window()
+            self.start_update()
+        else:
+            self.show_window()
 
     def _tray_clicked(self, reason):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -2374,6 +2400,7 @@ class AeroClick(QWidget):
             self.hide()
             if not a["tray_tip_shown"]:
                 a["tray_tip_shown"] = True
+                self._tray_message = "tip"
                 self._save_timer.start()
                 self.tray.showMessage(APP_NAME, "Still here in the tray, and your hotkeys still work! "
                                       "Right-click the icon to quit.", self._tray_icons[False], 4000)
@@ -2390,6 +2417,38 @@ class AeroClick(QWidget):
             # icon gone), so exit right here. Qt's own quit() can deadlock against the
             # input hooks after a click flood on X11, and the updater waits for our exit.
             hard_exit(0)
+
+
+def splash(action: str, *args):
+    """Talk to the exe's splash screen, if there is one. Never raises: a missing or
+    broken splash must not stop AeroClick from starting."""
+    try:
+        import pyi_splash
+        getattr(pyi_splash, action)(*args)
+    except Exception:
+        pass
+
+
+SHOW_REQUEST = Path(tempfile.gettempdir()) / "aeroclick-show-request"
+_instance_lock = None
+
+
+def claim_single_instance() -> bool:
+    """False if AeroClick is already running for this user (Windows). Two copies would
+    both react to every hotkey, so a second launch just brings the first one forward."""
+    global _instance_lock
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        _instance_lock = k32.CreateMutexW(None, False, "Local\\AeroClick-single-instance")
+        return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+    except Exception:
+        return True
 
 
 def hard_exit(code: int = 0):
@@ -2554,16 +2613,19 @@ def main():
                                       ctypes.byref(state), ctypes.sizeof(state))
         except Exception:
             pass
-    try:  # the exe's splash screen (only exists in PyInstaller builds)
-        import pyi_splash
-        pyi_splash.update_text("Warming up the bubbles…")
-    except ImportError:
-        pyi_splash = None
+    splash("update_text", "Warming up the bubbles…")
     args = sys.argv[1:]
     if args[:1] == ["--finish-update"] and len(args) >= 4:
-        if pyi_splash:
-            pyi_splash.close()
+        splash("close")
         finish_update(args[1], args[2], args[3])
+        return
+    if not claim_single_instance():
+        splash("close")
+        if "--startup" not in args:  # someone opened it again: bring the running one forward
+            try:
+                SHOW_REQUEST.write_text(str(time.time()), "utf-8")
+            except OSError:
+                pass
         return
     updated_from = args[args.index("--updated") + 1] if "--updated" in args[:-1] else None
     app = QApplication(sys.argv)
@@ -2581,8 +2643,7 @@ def main():
         w.show()
     elif not w.tray.isVisible():  # launched at login: stay out of the way (in the tray if possible)
         w.showMinimized()
-    if pyi_splash:
-        pyi_splash.close()
+    splash("close")
     if updated_from:
         w.flash(f"Updated to v{APP_VERSION} ✨", 5)
         threading.Thread(target=cleanup_update, args=(updated_from,), daemon=True).start()
